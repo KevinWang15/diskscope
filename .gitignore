@@ -1,0 +1,21 @@
+# Installed dependencies
+node_modules/
+
+# Packaged applications and generated evidence
+dist/
+shots/
+checks/
+coverage/
+
+# One-shot UI test state
+tests/.ui-profile/
+
+# Logs and local credentials
+*.log
+.env
+.env.*
+!.env.example
+
+# Operating-system metadata
+.DS_Store
+Thumbs.db

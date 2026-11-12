@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; font-src 'self'">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DiskScope</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="application">
+    <header class="app-header">
+      <nav class="menu-bar" aria-label="Application menu">
+        <div class="menu-root"><button class="menu-button" data-menu="file">File</button></div>
+        <div class="menu-root"><button class="menu-button" data-menu="edit">Edit</button></div>
+        <div class="menu-root"><button class="menu-button" data-menu="view">View</button></div>
+        <div class="menu-root"><button class="menu-button" data-menu="tools">Tools</button></div>
+        <div class="menu-root"><button class="menu-button" data-menu="help">Help</button></div>
+        <span class="brand"><i data-lucide="scan-search"></i> DiskScope</span>
+      </nav>
+      <div id="menu-popover" class="menu-popover hidden" role="menu"></div>
+      <div class="toolbar" role="toolbar" aria-label="Scan tools">
+        <button id="open-button" class="tool-button" title="Open folder (Ctrl+O)"><i data-lucide="folder-open"></i><span>Open</span></button>
+        <button id="refresh-button" class="tool-button icon-only" title="Rescan current folder (F5)"><i data-lucide="refresh-cw"></i></button>
+        <button id="stop-button" class="tool-button icon-only" title="Stop scan" disabled><i data-lucide="square"></i></button>
+        <button id="up-button" class="tool-button icon-only" title="Go to parent folder"><i data-lucide="arrow-up"></i></button>
+        <span class="toolbar-separator"></span>
+        <div class="location-field">
+          <i data-lucide="hard-drive"></i>
+          <input id="path-input" type="text" spellcheck="false" aria-label="Folder to analyze" placeholder="Choose a folder to analyze">
+          <button id="scan-button" title="Analyze the entered folder"><i data-lucide="play"></i><span>Scan</span></button>
+        </div>
+        <span class="toolbar-separator"></span>
+        <button id="zoom-out-button" class="tool-button icon-only" title="Zoom out of treemap (Escape)"><i data-lucide="zoom-out"></i></button>
+        <button id="zoom-in-button" class="tool-button icon-only" title="Zoom to selected directory"><i data-lucide="zoom-in"></i></button>
+        <button id="treemap-settings-button" class="tool-button" title="Treemap settings"><i data-lucide="sliders-horizontal"></i><span>Treemap</span></button>
+      </div>
+      <div id="treemap-options" class="options-popover hidden">
+        <label class="option-heading">Treemap display</label>
+        <label><input id="show-labels" type="checkbox" checked> Show file labels</label>
+        <label><input id="show-frames" type="checkbox"> Emphasize directory frames</label>
+        <label><input id="use-logical" type="checkbox"> Use logical size instead of allocated size</label>
+        <label>Maximum depth <select id="max-depth"><option>3</option><option>4</option><option>5</option><option selected>6</option><option>8</option><option>12</option></select></label>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="upper-panes">
+        <section class="panel directory-panel" aria-label="Directory analysis">
+          <div class="panel-tabs">
+            <button id="all-files-tab" class="panel-tab active" title="Directory tree"><i data-lucide="folder-tree"></i> All Files</button>
+            <button id="largest-files-tab" class="panel-tab" title="Largest files in this scan"><i data-lucide="list-ordered"></i> Largest Files</button>
+            <span id="root-summary" class="panel-summary"></span>
+          </div>
+          <div id="directory-container" class="data-view">
+            <div class="data-header directory-grid">
+              <button data-sort="name">Name <span class="sortmark"></span></button>
+              <button data-sort="proportion">Size Proportion</button>
+              <button data-sort="percentage">Percentage <span class="sortmark">▼</span></button>
+              <button data-sort="physical">Physical Size</button>
+              <button data-sort="logical">Logical Size</button>
+              <button data-sort="files">Files</button>
+            </div>
+            <div id="directory-scroll" class="virtual-scroll" tabindex="0" aria-label="Directory rows">
+              <div id="directory-spacer"><div id="directory-rows"></div></div>
+            </div>
+          </div>
+          <div id="largest-container" class="data-view hidden">
+            <div class="data-header largest-grid"><span>Name</span><span>Folder</span><span>Physical Size</span><span>Logical Size</span><span>Extension</span></div>
+            <div id="largest-scroll" class="virtual-scroll"><div id="largest-rows"></div></div>
+          </div>
+        </section>
+
+        <section class="panel extension-panel" aria-label="Extension analysis">
+          <div class="panel-tabs"><span class="panel-tab active"><i data-lucide="blocks"></i> Extensions</span><span id="extension-count" class="panel-summary"></span></div>
+          <div class="data-header extension-grid"><span>Extension</span><span>Color</span><span>Description</span><span>Bytes</span><span>%</span></div>
+          <div id="extension-scroll" class="virtual-scroll"><div id="extension-rows"></div></div>
+          <div id="extension-detail" class="selection-detail"><span class="muted">Select an extension to highlight matching files.</span></div>
+        </section>
+      </section>
+
+      <section class="panel treemap-panel" aria-label="Treemap analysis">
+        <div class="treemap-toolbar">
+          <span class="treemap-title"><i data-lucide="layout-dashboard"></i> Treemap</span>
+          <span id="treebox-engine" class="component-badge" title="Layout, painting, and navigation are powered by the locally installed Treebox component">Treebox</span>
+          <span id="breadcrumb" class="breadcrumb">Waiting for a scan</span>
+          <span id="hover-detail" class="hover-detail"></span>
+          <button id="clear-selection" class="small-button" title="Clear extension highlight" disabled><i data-lucide="x"></i> Clear highlight</button>
+        </div>
+        <div id="treemap" class="treemap-canvas">
+          <div id="empty-state" class="empty-state">
+            <i data-lucide="scan-search"></i>
+            <strong>See where your disk space goes</strong>
+            <span>Opening a folder links its directory sizes, file types, and treemap.</span>
+            <button id="empty-open-button" class="primary-button"><i data-lucide="folder-open"></i> Choose a folder</button>
+          </div>
+        </div>
+        <div id="scan-overlay" class="scan-overlay hidden"><div class="progress-track"><div id="scan-progress-bar"></div></div><span id="scan-overlay-text">Scanning…</span></div>
+      </section>
+    </main>
+
+    <footer class="status-bar">
+      <span id="status-icon"><i data-lucide="check-circle-2"></i></span>
+      <span id="status-text">Ready</span>
+      <span id="scan-stats"></span>
+      <span id="selection-path" class="status-path"></span>
+      <span id="memory-usage">Memory —</span>
+    </footer>
+  </div>
+  <div id="toast" class="toast hidden" role="status"></div>
+  <script src="../node_modules/@kevinwang15/treebox/build/treebox.js"></script>
+  <script src="../node_modules/lucide/dist/umd/lucide.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
