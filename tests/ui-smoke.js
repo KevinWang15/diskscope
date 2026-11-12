@@ -39,9 +39,13 @@ async function run() {
     socket.addEventListener('error', reject, { once: true });
   });
   let nextId = 1;
+  const consoleMessages = [];
   const pending = new Map();
   socket.addEventListener('message', (event) => {
     const message = JSON.parse(event.data);
+    if (message.method === 'Runtime.consoleAPICalled') {
+      consoleMessages.push(message.params.args.map(argument => argument.value ?? argument.description ?? '').join(' '));
+    }
     if (!message.id || !pending.has(message.id)) return;
     const request = pending.get(message.id);
     pending.delete(message.id);
@@ -79,11 +83,45 @@ async function run() {
     await delay(750);
     assert(document.querySelector('#breadcrumb').textContent === rootBreadcrumb, 'Treemap Escape did not return to the root');
 
-    document.querySelector('.extension-row').click();
-    assert(document.querySelector('.extension-row.selected'), 'Extension selection did not become active');
-    assert(!document.querySelector('#clear-selection').disabled, 'Clear highlight was not enabled');
-    document.querySelector('#clear-selection').click();
-    assert(!document.querySelector('.extension-row.selected'), 'Clear highlight left a selection active');
+    const gradientColors = [];
+    const createLinearGradient = CanvasRenderingContext2D.prototype.createLinearGradient;
+    CanvasRenderingContext2D.prototype.createLinearGradient = function (...args) {
+      const gradient = createLinearGradient.apply(this, args);
+      const addColorStop = gradient.addColorStop.bind(gradient);
+      gradient.addColorStop = (offset, color) => {
+        gradientColors.push(color);
+        addColorStop(offset, color);
+      };
+      return gradient;
+    };
+    try {
+      document.querySelector('#refresh-button').click();
+      for (let attempt = 0; attempt < 300 && !document.querySelector('#refresh-button').disabled; attempt += 1) await delay(100);
+      assert(document.querySelector('#refresh-button').disabled, 'The rescan did not start');
+      for (let attempt = 0; attempt < 300 && document.querySelector('#refresh-button').disabled; attempt += 1) await delay(100);
+      assert(document.querySelector('#status-text')?.textContent === 'Ready', 'The diagnostic rescan did not complete');
+      for (let attempt = 0; attempt < 300 && (!document.querySelector('#treemap canvas') || !document.querySelector('.extension-row')); attempt += 1) await delay(100);
+      assert(document.querySelector('#treemap canvas'), 'The treemap did not finish rebuilding after the rescan');
+
+      document.querySelector('.extension-row').click();
+      assert(document.querySelector('.extension-row.selected'), 'Extension selection did not become active');
+      assert(!document.querySelector('#clear-selection').disabled, 'Clear highlight was not enabled');
+      await delay(100);
+      assert(gradientColors.some(color => color.endsWith(', 1)')), 'The selected tile did not receive an opaque highlight');
+
+      const currentCanvas = document.querySelector('#treemap canvas');
+      currentCanvas.blur();
+      currentCanvas.dispatchEvent(new PointerEvent('pointerleave', { pointerId: 1, pointerType: 'mouse' }));
+      gradientColors.length = 0;
+      document.querySelector('#clear-selection').click();
+      assert(!document.querySelector('.extension-row.selected'), 'Clear highlight left a selection active');
+      await delay(250);
+      const restingColors = gradientColors.filter(color => color.startsWith('rgba('));
+      assert(restingColors.length > 0, 'The treemap did not repaint its resting colors');
+      assert(restingColors.every(color => color.endsWith(', 0.82)')), 'Resting tiles must have subtly translucent fills: ' + JSON.stringify([...new Set(restingColors)].slice(0, 12)));
+    } finally {
+      CanvasRenderingContext2D.prototype.createLinearGradient = createLinearGradient;
+    }
 
     document.querySelector('#largest-files-tab').click();
     const largestRows = document.querySelectorAll('.largest-row').length;
@@ -97,9 +135,10 @@ async function run() {
     document.querySelector('#treemap-settings-button').click();
 
     document.querySelector('#refresh-button').click();
-    await delay(300);
+    for (let attempt = 0; attempt < 300 && document.querySelector('#stop-button').disabled; attempt += 1) await delay(50);
+    assert(!document.querySelector('#stop-button').disabled, 'The replacement scan did not start');
     document.querySelector('#stop-button').click();
-    await delay(700);
+    for (let attempt = 0; attempt < 300 && document.querySelector('#status-text')?.textContent !== 'Stopped'; attempt += 1) await delay(50);
     assert(document.querySelector('#status-text')?.textContent === 'Stopped', 'Cancellation did not stop the replacement scan');
     return { scan: 'complete', directoryRows, extensionRows, largestRows, zoom: 'passed', escape: 'passed', highlight: 'passed', options: 'passed', cancellation: 'passed' };
   })()`;
@@ -107,7 +146,10 @@ async function run() {
   socket.send(JSON.stringify({ id: nextId++, method: 'Browser.close', params: {} }));
   await delay(400);
   socket.close();
-  if (evaluation.exceptionDetails) throw new Error(evaluation.exceptionDetails.exception?.description || evaluation.exceptionDetails.text);
+  if (evaluation.exceptionDetails) {
+    if (consoleMessages.length) console.error('Browser console:\n' + consoleMessages.join('\n'));
+    throw new Error(evaluation.exceptionDetails.exception?.description || evaluation.exceptionDetails.text);
+  }
   return evaluation.result.value;
 }
 

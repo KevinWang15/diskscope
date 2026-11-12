@@ -102,33 +102,37 @@
     return { r: (number >> 16) & 255, g: (number >> 8) & 255, b: number & 255 };
   }
 
-  function colorString(color) {
-    return `rgb(${Math.round(color.r)}, ${Math.round(color.g)}, ${Math.round(color.b)})`;
+  const RESTING_TILE_OPACITY = .82;
+
+  function colorString(color, alpha = 1) {
+    return `rgba(${Math.round(color.r)}, ${Math.round(color.g)}, ${Math.round(color.b)}, ${alpha})`;
   }
 
-  function adjustColor(hex, amount) {
+  function adjustColor(hex, amount, alpha) {
     const color = parseHex(hex);
     const target = amount >= 0 ? 255 : 0;
     const fraction = Math.abs(amount);
-    return colorString({ r: color.r + (target - color.r) * fraction, g: color.g + (target - color.g) * fraction, b: color.b + (target - color.b) * fraction });
+    return colorString({ r: color.r + (target - color.r) * fraction, g: color.g + (target - color.g) * fraction, b: color.b + (target - color.b) * fraction }, alpha);
   }
 
-  function dimColor(hex) {
+  function dimColor(hex, alpha) {
     const color = parseHex(hex);
-    return colorString({ r: 32 + color.r * .15, g: 38 + color.g * .15, b: 45 + color.b * .15 });
+    return colorString({ r: 32 + color.r * .15, g: 38 + color.g * .15, b: 45 + color.b * .15 }, alpha);
   }
 
-  function paintItem({ ctx, item, bounds }) {
+  function paintItem({ ctx, hovering, item, bounds }) {
     const base = item.kind === 'extension'
       ? colorForExtension(item.extension)
       : palette[hashText(`${item.nodeId}:${item.text}`) % palette.length];
     const selected = item.kind === 'extension' && item.extension === state.highlightExtension;
+    // Treebox paints labels separately, so the fill can stay translucent at rest.
+    const alpha = selected || hovering ? 1 : RESTING_TILE_OPACITY;
     const dimmed = state.highlightExtension && item.kind === 'extension' && !selected;
-    if (dimmed) return dimColor(base);
+    if (dimmed) return dimColor(base, alpha);
     const gradient = ctx.createLinearGradient(bounds.x0, bounds.y1, bounds.x0, bounds.y0);
-    gradient.addColorStop(0, adjustColor(base, selected ? .32 : -.22));
-    gradient.addColorStop(.55, adjustColor(base, selected ? .52 : .04));
-    gradient.addColorStop(1, adjustColor(base, selected ? .72 : .26));
+    gradient.addColorStop(0, adjustColor(base, selected ? .32 : -.22, alpha));
+    gradient.addColorStop(.55, adjustColor(base, selected ? .52 : .04, alpha));
+    gradient.addColorStop(1, adjustColor(base, selected ? .72 : .26, alpha));
     return gradient;
   }
 

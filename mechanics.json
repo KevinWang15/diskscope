@@ -18,7 +18,8 @@
     {"name": "Screenshot frame count", "group": "screenshot", "value": 120, "unit": "drawn animation frames", "source": "renderer/app.js frame callback and main.js captureScreenshot"},
     {"name": "Screenshot background throttling", "group": "screenshot", "value": false, "source": "main.js BrowserWindow backgroundThrottling"},
     {"name": "Screenshot window lowers on Windows", "group": "screenshot", "value": true, "source": "main.js SetWindowPos with HWND_BOTTOM when screenshot requested"},
-    {"name": "Screenshot window lowers on macOS or Linux", "group": "screenshot", "value": false, "source": "main.js lowerForScreenshot platform guard"}
+    {"name": "Screenshot window lowers on macOS or Linux", "group": "screenshot", "value": false, "source": "main.js lowerForScreenshot platform guard"},
+    {"name": "Resting treemap tile opacity", "group": "treemap", "value": 0.82, "unit": "fraction", "source": "renderer/app.js RESTING_TILE_OPACITY"}
   ],
   "application": "DiskScope",
   "reference": "WinDirStat 2.9.3.2253",
