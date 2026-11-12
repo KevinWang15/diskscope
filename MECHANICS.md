@@ -13,6 +13,10 @@ The scanner does not follow symbolic links. Dot entries are not returned by Node
 - The treemap and extension percentages use the selected size metric. Empty files do not consume area. Each directory has leaves for its directly contained files, grouped by extension, plus child directory groups. A `[files]` weight is not added separately.
 - Directory sizes and file counts include descendants. The largest-files list retains the 100 largest logical-size entries using a bounded top-N collection.
 
+## Treemap painting
+
+Resting Treebox blocks use 82%-opaque gradient fills, allowing a subtle view of the underlying hierarchy. Highlighted fills are fully opaque, and Treebox's existing hover opacity and filter provide the pointer focus cue. Labels retain their original opacity because the transparency is applied only to the fill colors.
+
 ## Performance and implementation choices
 
 These are implementation decisions, not facts claimed about the original:
