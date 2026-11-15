@@ -21,6 +21,11 @@ let nextId = 1;
 let records = [];
 let flushTimer = null;
 let largest = [];
+const largestByExtension = new Map();
+const seenFiles = new Set();
+const seenDirectories = new Map();
+let rootDevice = null;
+let scanComplete = false;
 let totalLogical = 0;
 let totalPhysical = 0;
 let totalFiles = 0;
@@ -90,17 +95,27 @@ function addDirectory(parentId, target, name, depth) {
   return node;
 }
 
-function rememberFile(file) {
-  if (largest.length && file.logical < largest[largest.length - 1].logical && largest.length >= largestLimit) return;
+function insertBySize(files, file) {
+  if (files.length && file.logical < files[files.length - 1].logical && files.length >= largestLimit) return;
   let low = 0;
-  let high = largest.length;
+  let high = files.length;
   while (low < high) {
     const middle = (low + high) >>> 1;
-    if (largest[middle].logical >= file.logical) low = middle + 1;
+    if (files[middle].logical >= file.logical) low = middle + 1;
     else high = middle;
   }
-  largest.splice(low, 0, file);
-  if (largest.length > largestLimit) largest.pop();
+  files.splice(low, 0, file);
+  if (files.length > largestLimit) files.pop();
+}
+
+function rememberFile(file) {
+  insertBySize(largest, file);
+  let files = largestByExtension.get(file.extension);
+  if (!files) {
+    files = [];
+    largestByExtension.set(file.extension, files);
+  }
+  insertBySize(files, file);
 }
 
 function addExtension(groups, extension, logical, physical) {
@@ -130,14 +145,32 @@ async function inspectFile(parent, entry) {
     if (stat && stat.isDirectory()) return { directory: entry };
     return null;
   }
+  const identity = `${stat.dev}:${stat.ino}`;
+  if (stat.ino !== '0' && seenFiles.has(identity)) return null;
+  if (stat.ino !== '0') seenFiles.add(identity);
   const logical = Number.isFinite(stat.size) ? stat.size : 0;
   const physical = allocatedSize(stat, logical);
   totalLogical += logical;
   totalPhysical += physical;
   totalFiles += 1;
   const modified = Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : 0;
-  rememberFile({ path: target, name: entry.name, logical, physical, modified, extension: extensionOf(entry.name) || emptyExtension });
-  return { logical, physical, modified, extension: extensionOf(entry.name) };
+  const extension = extensionOf(entry.name);
+  rememberFile({ path: target, name: entry.name, logical, physical, modified, extension: extension || emptyExtension });
+  return { logical, physical, modified, extension };
+}
+
+function finishEmptyDirectory(node, details = {}) {
+  queue({
+    op: 'done',
+    node: {
+      id: node.id, logical: 0, physical: 0, ownLogical: 0, ownPhysical: 0,
+      ownFileCount: 0, fileCount: 0, directoryCount: 0, extensions: [],
+      dominantExtension: emptyExtension, dominantLogical: 0, dominantPhysical: 0,
+      lastModified: 0, error: details.error || null, complete: true,
+      ...details
+    }
+  });
+  return { logical: 0, physical: 0, fileCount: 0, directoryCount: 0, dominant: null, errors: details.error ? 1 : 0 };
 }
 
 async function scanDirectory(node) {
@@ -152,20 +185,19 @@ async function scanDirectory(node) {
   let entries;
 
   try {
+    const stat = await limitStat(() => filesystem.stat(node.path));
+    if (rootDevice === null) rootDevice = stat.dev;
+    if (node.parentId !== null && stat.dev !== rootDevice) return finishEmptyDirectory(node, { mounted: true });
+    if (stat.ino !== '0') {
+      const identity = `${stat.dev}:${stat.ino}`;
+      const existing = seenDirectories.get(identity);
+      if (existing && existing !== node.path) return finishEmptyDirectory(node, { aliasOf: existing });
+      seenDirectories.set(identity, node.path);
+    }
     entries = await limitDirectory(() => filesystem.readdir(node.path));
   } catch (error) {
     totalErrors += 1;
-    errors = 1;
-    queue({
-      op: 'done',
-      node: {
-        id: node.id, logical: 0, physical: 0, ownLogical: 0, ownPhysical: 0,
-        ownFileCount: 0, fileCount: 0, directoryCount: 0, extensions: [],
-        dominantExtension: emptyExtension, dominantLogical: 0, dominantPhysical: 0,
-        lastModified: 0, error: error.message, complete: true
-      }
-    });
-    return { logical: 0, physical: 0, fileCount: 0, directoryCount: 0, dominant: null, errors };
+    return finishEmptyDirectory(node, { error: error.message });
   }
   if (!entries || cancelled) return null;
 
@@ -252,7 +284,16 @@ async function scanDirectory(node) {
 }
 
 parentPort.on('message', (message) => {
-  if (message.type !== 'cancel' || message.jobId !== jobId || cancelled) return;
+  if (message.jobId !== jobId || cancelled) return;
+  if (message.type === 'largest' && scanComplete) {
+    parentPort.postMessage({
+      type: 'largest', jobId, requestId: message.requestId,
+      extension: message.extension,
+      largest: largestByExtension.get(message.extension) || []
+    });
+    return;
+  }
+  if (message.type !== 'cancel') return;
   cancelled = true;
   records = [];
   if (flushTimer) clearTimeout(flushTimer);
@@ -265,6 +306,7 @@ parentPort.on('message', (message) => {
     await scanDirectory(root);
     if (cancelled) return;
     flush();
+    scanComplete = true;
     parentPort.postMessage({ type: 'complete', jobId, largest });
   } catch (error) {
     if (!cancelled) {
@@ -272,6 +314,6 @@ parentPort.on('message', (message) => {
       parentPort.postMessage({ type: 'fatal', jobId, error: error.stack || error.message });
     }
   } finally {
-    parentPort.close();
+    if (!scanComplete) parentPort.close();
   }
 })();

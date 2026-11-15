@@ -11,7 +11,8 @@ The scanner does not follow symbolic links. Dot entries are not returned by Node
 - **Logical size** is the file length reported by `stat.size`, summed over regular files.
 - **Physical size** uses `stat.blocks * 512` when the platform exposes allocated block counts. Windows Node builds normally omit this field, so logical size is the explicit fallback. The original Windows executable calls `GetCompressedFileSizeW` for compressed/allocated size; reproducing that native call exactly would require a platform-specific native helper and is not currently verified.
 - The treemap and extension percentages use the selected size metric. Empty files do not consume area. Each directory has leaves for its directly contained files, grouped by extension, plus child directory groups. A `[files]` weight is not added separately. During extension filtering, non-matching leaves and directories without matching descendants are omitted, and directory sizes and counts are recalculated from matching files.
-- Directory sizes and file counts include descendants. The largest-files list retains the 100 largest logical-size entries using a bounded top-N collection; extension filtering limits that existing ranking to matching entries.
+- Directory sizes and file counts include descendants. Directories and regular files are deduplicated by their exact string-form device and inode identities, so hard links and macOS firmlink aliases are counted once. Aliased directories are retained as zero-size rows with an explanatory tooltip. Descending into a directory whose device differs from the scan root is skipped as a mounted volume.
+- The largest-files list retains the 100 largest logical-size entries using a bounded top-N collection. The scanner also retains a separate top 100 for each extension and answers on-demand renderer queries after completion without transferring every extension's ranking eagerly.
 
 ## Treemap painting
 
@@ -57,7 +58,7 @@ Resource evidence names Rows, Squarified, Hilbert, and Moore layouts. The exact 
 
 ## Verified external behavior and remaining differences
 
-The original uses `FindFirstFileExW` on Windows, skips `.` and `..`, queries drive capacity with `GetDiskFreeSpaceW`/`GetDiskFreeSpaceExW`, and handles network and reparse-point paths. DiskScope instead relies on the portable adapter above and currently has no native compressed-size, owner, alternate-data-stream, hard-link deduplication, or NTFS change-journal integration.
+The original uses `FindFirstFileExW` on Windows, skips `.` and `..`, queries drive capacity with `GetDiskFreeSpaceW`/`GetDiskFreeSpaceExW`, and handles network and reparse-point paths. DiskScope instead relies on the portable adapter above and currently has no native compressed-size, owner, alternate-data-stream, or NTFS change-journal integration.
 
 The interface uses neutral original styling and Lucide icons, not WinDirStat's icon resources. Sorting and resizing are supported for the principal columns, but arbitrary saved column layouts, localized resources, cleanup recipes, reports by email, and every original options dialog are outside the current implemented interface.
 

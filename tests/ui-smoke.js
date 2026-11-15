@@ -86,6 +86,26 @@ async function run() {
     for (let attempt = 0; attempt < 300 && document.querySelector('#breadcrumb').textContent !== rootBreadcrumb; attempt += 1) await delay(50);
     assert(document.querySelector('#breadcrumb').textContent === rootBreadcrumb, 'Treemap Escape did not return to the root');
 
+    const treeScroll = document.querySelector('#directory-scroll');
+    treeScroll.scrollTop = treeScroll.scrollHeight;
+    treeScroll.dispatchEvent(new Event('scroll'));
+    await delay(50);
+    const canvasBounds = canvas.getBoundingClientRect();
+    canvas.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: canvasBounds.left + canvasBounds.width * 0.2, clientY: canvasBounds.top + 50 }));
+    for (let attempt = 0; attempt < 300 && document.querySelector('.directory-row.selected')?.querySelector('.name-label').textContent !== 'node_modules'; attempt += 1) await delay(50);
+    const revealedRow = document.querySelector('.directory-row.selected');
+    assert(revealedRow?.querySelector('.name-label').textContent === 'node_modules', 'The treemap did not select node_modules');
+    const revealedBounds = revealedRow.getBoundingClientRect();
+    const treeBounds = treeScroll.getBoundingClientRect();
+    assert(revealedBounds.top >= treeBounds.top - 1 && revealedBounds.bottom <= treeBounds.bottom + 1, 'The selected treemap directory was not revealed in the file tree');
+    const breadcrumb = document.querySelector('#breadcrumb');
+    assert(breadcrumb.querySelector('.breadcrumb-root'), 'The breadcrumb root control is missing');
+    assert(!breadcrumb.textContent.includes('diskscope'), 'The breadcrumb still shows the scan-root name');
+    assert(breadcrumb.textContent.includes('node_modules'), 'The current directory is missing from the breadcrumb');
+    breadcrumb.querySelector('.breadcrumb-root').click();
+    for (let attempt = 0; attempt < 300 && breadcrumb.textContent.includes('node_modules'); attempt += 1) await delay(50);
+    assert(!breadcrumb.textContent.includes('node_modules'), 'The root breadcrumb control did not navigate');
+
     const gradientColors = [];
     const createLinearGradient = CanvasRenderingContext2D.prototype.createLinearGradient;
     CanvasRenderingContext2D.prototype.createLinearGradient = function (...args) {
@@ -139,6 +159,7 @@ async function run() {
       const changedRatio = changedPixels / (restingPixels.length / 4);
       assert(changedRatio > 0.01, 'Extension filtering barely changed the visible canvas: ' + (changedRatio * 100).toFixed(2) + '%');
       document.querySelector('#largest-files-tab').click();
+      for (let attempt = 0; attempt < 300 && !document.querySelector('.largest-row'); attempt += 1) await delay(50);
       const filteredLargestRows = [...document.querySelectorAll('.largest-row')];
       assert(filteredLargestRows.length > 0, 'The filtered largest-files view is empty');
       assert(filteredLargestRows.every(row => row.dataset.extension === filterExtension), 'The largest-files view contains a non-matching extension');
@@ -172,7 +193,8 @@ async function run() {
     document.querySelector('#show-labels').click();
     document.querySelector('#treemap-settings-button').click();
 
-    document.querySelector('#refresh-button').click();
+    document.querySelector('#path-input').value = '/Users/ke';
+    document.querySelector('#scan-button').click();
     for (let attempt = 0; attempt < 300 && document.querySelector('#stop-button').disabled; attempt += 1) await delay(50);
     assert(!document.querySelector('#stop-button').disabled, 'The replacement scan did not start');
     for (let attempt = 0; attempt < 300 && !document.querySelector('.extension-row'); attempt += 1) await delay(20);
@@ -191,7 +213,7 @@ async function run() {
     assert(document.querySelector('#status-text')?.textContent === 'Stopped', 'Cancellation did not stop the replacement scan');
     assert(!document.querySelector('.extension-row.pending'), 'Cancellation left a queued filter active');
     assert(document.querySelector('#all-files-label').textContent === 'All Files', 'Cancellation did not restore the directory tab');
-    return { scan: 'complete', directoryRows, extensionRows, largestRows, zoom: 'passed', escape: 'passed', highlight: 'passed', options: 'passed', cancellation: 'passed' };
+    return { scan: 'complete', directoryRows, extensionRows, largestRows, zoom: 'passed', escape: 'passed', reveal: 'passed', breadcrumb: 'passed', highlight: 'passed', options: 'passed', cancellation: 'passed' };
   })()`;
   const evaluation = await call('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
   socket.send(JSON.stringify({ id: nextId++, method: 'Browser.close', params: {} }));

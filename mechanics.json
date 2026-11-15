@@ -31,13 +31,16 @@
     "followSymlinks": false,
     "skipDotEntries": true,
     "largestFilesLimit": 100,
+    "largestFilesPerExtension": 100,
+    "directoryDeduplication": "exact device and inode strings; aliases are not traversed twice",
+    "mountBoundary": "skip descendants whose device differs from the scan root",
     "onDescendantError": "retain-partial-directory"
   },
   "sizes": {
     "logical": "sum(stat.size) for regular files",
     "physical": "stat.blocks * 512 when available; otherwise logical size",
     "windowsCompressedSize": "unverified; native GetCompressedFileSizeW not called",
-    "hardLinkDeduplication": false
+    "hardLinkDeduplication": true
   },
   "treemap": {
     "library": "@kevinwang15/treebox@0.4.x",

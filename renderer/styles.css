@@ -116,7 +116,14 @@ button.panel-tab:hover { background: #303841; }
 
 .treemap-panel { position: relative; }
 .treemap-toolbar { height: 30px; flex: 0 0 30px; display: flex; align-items: center; gap: 12px; background: #242a31; border-bottom: 1px solid #3a424b; padding: 0 8px; font-size: 11px; }
-.breadcrumb { color: #b1bdc9; max-width: 44%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.breadcrumb { min-width: 0; max-width: 60%; display: flex; align-items: center; gap: 2px; overflow: auto; white-space: nowrap; scrollbar-width: none; }
+.breadcrumb::-webkit-scrollbar { display: none; }
+.breadcrumb-root, .breadcrumb-link { flex: 0 0 auto; border: 0; border-radius: 3px; background: transparent; color: #b1bdc9; padding: 3px 5px; line-height: 1.2; cursor: pointer; }
+.breadcrumb-root { display: flex; align-items: center; }
+.breadcrumb-root svg { width: 13px; height: 13px; }
+.breadcrumb-root:hover, .breadcrumb-link:hover:not(:disabled) { background: #303a44; color: #f2f6fa; }
+.breadcrumb-link[aria-current="location"]:disabled { opacity: 1; color: #e5eef6; cursor: default; }
+.breadcrumb-separator { flex: 0 0 auto; color: #65727e; }
 .hover-detail { margin-left: auto; color: #a8b4c0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .small-button { display: flex; align-items: center; gap: 4px; border: 1px solid #46525e; border-radius: 2px; background: #2b333c; padding: 3px 6px; font-size: 10px; white-space: nowrap; }
 .small-button svg { width: 11px; height: 11px; }

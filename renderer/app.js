@@ -24,6 +24,9 @@
     filterLockUntil: 0,
     currentTab: 'all',
     largest: [],
+    largestByExtension: new Map(),
+    largestRequest: 0,
+    largestLoading: null,
     sortKey: 'percentage',
     sortAscending: false,
     progress: { totalLogical: 0, totalPhysical: 0, totalFiles: 0, totalDirectories: 0, totalErrors: 0 },
@@ -166,6 +169,12 @@
       .filter((child) => child && (!state.highlightTotals || nodeFileCount(child) > 0));
   }
 
+  function directoryTooltip(node) {
+    if (node.aliasOf) return `${node.path} — alias of ${node.aliasOf}; not counted again`;
+    if (node.mounted) return `${node.path} — mounted volume; not included in this scan`;
+    return node.path;
+  }
+
   function selectedNode() {
     return state.nodes.get(state.selectedId) || null;
   }
@@ -227,7 +236,7 @@
       const logical = nodeMetric(node, 'logical');
       const percentage = parent ? nodeSize(node) / Math.max(1, nodeSize(parent)) : 1;
       const rootPercentage = root?.complete ? nodeSize(node) / Math.max(1, nodeSize(root)) : null;
-      html.push(`<div class="directory-row${node.id === state.selectedId ? ' selected' : ''}${node.error ? ' partial' : ''}" data-id="${node.id}" style="top:${index * ROW_HEIGHT}px;position:absolute;left:0;right:0" title="${escapeHtml(node.path)}">
+      html.push(`<div class="directory-row${node.id === state.selectedId ? ' selected' : ''}${node.error ? ' partial' : ''}" data-id="${node.id}" style="top:${index * ROW_HEIGHT}px;position:absolute;left:0;right:0" title="${escapeHtml(directoryTooltip(node))}">
         <span class="tree-name" style="--indent:${node.depth}">
           <button class="tree-toggle${hasChildren ? '' : ' placeholder'}" data-toggle="${node.id}" tabindex="-1" aria-label="${expanded ? 'Collapse' : 'Expand'} ${escapeHtml(node.name)}"><i data-lucide="chevron-${expanded ? 'down' : 'right'}"></i></button>
           <i data-lucide="${hasChildren ? (expanded ? 'folder-open' : 'folder') : 'folder'}"></i>
@@ -301,19 +310,39 @@
 
   function renderLargest() {
     const container = $('#largest-rows');
-    const files = state.highlightExtension
-      ? state.largest.filter((file) => file.extension === state.highlightExtension)
-      : state.largest;
-    if (!files.length) {
+    const extension = state.highlightExtension;
+    const files = extension ? state.largestByExtension.get(extension) : state.largest;
+    if (!files?.length) {
       const message = state.scanning
         ? 'The largest-files ranking is available when the scan completes.'
-        : state.highlightExtension ? 'No matching files appear in the current largest-files ranking.' : 'No regular files were found.';
+        : state.largestLoading === extension ? `Loading largest ${selectedExtensionLabel()} files…`
+          : extension ? 'No matching files were found.' : 'No regular files were found.';
       container.innerHTML = `<div class="empty-list">${message}</div>`;
       return;
     }
     container.innerHTML = files.map((file) => `<div class="largest-row" data-path="${escapeHtml(file.path)}" data-extension="${escapeHtml(file.extension)}" title="${escapeHtml(file.path)} — double-click to open">
       <span>${escapeHtml(file.name)}</span><span>${escapeHtml(file.path.slice(0, -file.name.length).replace(/[\\/]$/, ''))}</span><span>${formatBytes(file.physical)}</span><span>${formatBytes(file.logical)}</span><span>${escapeHtml(displayExtension(file.extension))}</span>
     </div>`).join('');
+  }
+
+  async function loadLargestFiles(extension) {
+    const request = ++state.largestRequest;
+    const jobId = state.jobId;
+    state.largestLoading = extension;
+    renderLargest();
+    try {
+      const files = await window.diskScope.getLargest(jobId, extension);
+      if (request === state.largestRequest && jobId === state.jobId && state.highlightExtension === extension) {
+        state.largestByExtension.set(extension, files);
+      }
+    } catch (error) {
+      if (request === state.largestRequest) showToast(error.message, 4000);
+    } finally {
+      if (request === state.largestRequest) {
+        state.largestLoading = null;
+        renderLargest();
+      }
+    }
   }
 
   function updateSelectionDetail() {
@@ -335,14 +364,26 @@
     }
   }
 
-  function pathBreadcrumb(nodeId) {
-    const names = [];
+  function renderBreadcrumb(nodeId) {
+    const breadcrumb = $('#breadcrumb');
+    const nodes = [];
     let node = state.nodes.get(nodeId);
     while (node) {
-      names.unshift(node.name);
+      nodes.unshift(node);
       node = state.nodes.get(node.parentId);
     }
-    return names.join(' › ') || state.directory;
+    if (!nodes.length) {
+      breadcrumb.textContent = state.directory || 'Waiting for a scan';
+      return;
+    }
+    const html = [`<button class="breadcrumb-root" data-breadcrumb="${state.rootId}" title="Go to scan root: ${escapeHtml(state.directory)}" aria-label="Go to scan root: ${escapeHtml(state.directory)}"><i data-lucide="hard-drive"></i></button>`];
+    for (let index = 1; index < nodes.length; index += 1) {
+      const entry = nodes[index];
+      const current = entry.id === nodeId;
+      html.push(`<span class="breadcrumb-separator" aria-hidden="true">›</span><button class="breadcrumb-link" data-breadcrumb="${entry.id}" title="${escapeHtml(entry.path)}"${current ? ' aria-current="location" disabled' : ''}>${escapeHtml(entry.name)}</button>`);
+    }
+    breadcrumb.innerHTML = html.join('');
+    refreshIcons();
   }
 
   function selectDirectory(id, options = {}) {
@@ -350,10 +391,11 @@
     state.selectedId = id;
     expandAncestors(id);
     renderDirectoryRows();
+    revealSelectionInTree();
     renderExtensions();
     updateSelectionDetail();
     $('#selection-path').textContent = state.nodes.get(id).path;
-    $('#breadcrumb').textContent = pathBreadcrumb(id);
+    renderBreadcrumb(id);
     if (options.zoom !== false) {
       const item = state.treeItems.get(id);
       if (state.treebox && id === state.rootId) state.treebox.zoomTo(null).catch(() => {});
@@ -413,6 +455,7 @@
         state.filterLockUntil = performance.now() + 300;
         updateViewLabels();
         renderFilteredViews();
+        if (!state.largestByExtension.has(extension)) loadLargestFiles(extension);
         setStatus('Ready', 'check-circle-2');
         showToast(`Showing only ${selectedExtensionLabel()} files`, 1800);
       } catch (error) {
@@ -489,6 +532,7 @@
           state.selectedId = node.id;
           state.activeTreeNodeId = node.id;
           state.expanded.add(node.id);
+          renderBreadcrumb(node.id);
         }
       } else if (record.op === 'done') {
         const node = state.nodes.get(record.node.id);
@@ -646,7 +690,7 @@
         selectDirectory(payload.node.nodeId, { zoom: false, keepExtension: true });
       } else {
         state.activeTreeNodeId = state.rootId;
-        $('#breadcrumb').textContent = state.directory;
+        renderBreadcrumb(state.rootId);
       }
       $('#zoom-out-button').disabled = !payload.canZoomOut;
     } else if (type === 'open' && payload) {
@@ -676,6 +720,9 @@
     state.hoverItem = null;
     updateViewLabels();
     state.largest = [];
+    state.largestByExtension.clear();
+    state.largestRequest += 1;
+    state.largestLoading = null;
     state.progress = { totalLogical: 0, totalPhysical: 0, totalFiles: 0, totalDirectories: 0, totalErrors: 0 };
     state.treeDirty = false;
     clearTimeout(state.treeBuildTimer);
@@ -856,6 +903,8 @@
     state.pendingExtension = null;
     state.highlightExtension = null;
     state.highlightTotals = null;
+    state.largestRequest += 1;
+    state.largestLoading = null;
     updateViewLabels();
     renderDirectoryRows();
     renderExtensions();
@@ -917,6 +966,10 @@
     $('#zoom-in-button').addEventListener('click', () => selectDirectory(state.selectedId));
     $('#treemap-settings-button').addEventListener('click', toggleOptions);
     $('#clear-selection').addEventListener('click', clearHighlight);
+    $('#breadcrumb').addEventListener('click', (event) => {
+      const button = event.target.closest('[data-breadcrumb]');
+      if (button) selectDirectory(Number(button.dataset.breadcrumb));
+    });
 
     $('#directory-rows').addEventListener('click', (event) => {
       const toggle = event.target.closest('[data-toggle]');

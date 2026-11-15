@@ -22,8 +22,17 @@ class NodeFileSystem extends FileSystem {
     return this.promises.readdir(directory, { withFileTypes: true });
   }
 
-  stat(target) {
-    return this.promises.stat(target, { bigint: false });
+  async stat(target) {
+    const stat = await this.promises.stat(target, { bigint: true });
+    return {
+      dev: String(stat.dev),
+      ino: String(stat.ino),
+      size: Number(stat.size),
+      blocks: Number(stat.blocks),
+      mtimeMs: Number(stat.mtimeMs),
+      isFile: () => stat.isFile(),
+      isDirectory: () => stat.isDirectory()
+    };
   }
 
   realpath(target) {

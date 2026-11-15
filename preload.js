@@ -14,6 +14,7 @@ contextBridge.exposeInMainWorld('diskScope', {
   chooseDirectory: (current) => ipcRenderer.invoke('dialog:choose-directory', current),
   startScan: (directory, options) => ipcRenderer.invoke('scan:start', directory, options),
   cancelScan: (jobId) => ipcRenderer.invoke('scan:cancel', jobId),
+  getLargest: (jobId, extension) => ipcRenderer.invoke('scan:largest', jobId, extension),
   reveal: (target) => ipcRenderer.invoke('file:reveal', target),
   open: (target) => ipcRenderer.invoke('file:open', target),
   showAbout: () => ipcRenderer.invoke('app:about'),

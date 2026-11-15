@@ -14,6 +14,7 @@ function runScan(rootPath, options = {}) {
     const jobId = 42;
     const nodes = new Map();
     const records = [];
+    let largest = [];
     let worker;
     const timeout = setTimeout(() => {
       worker?.terminate();
@@ -39,8 +40,12 @@ function runScan(rootPath, options = {}) {
           }
         }
       } else if (message.type === 'complete') {
+        largest = message.largest;
+        worker.postMessage({ type: 'largest', jobId, requestId: 1, extension: 'zip' });
+      } else if (message.type === 'largest') {
         clearTimeout(timeout);
-        resolve({ nodes, records, largest: message.largest });
+        resolve({ nodes, records, largest, extensionLargest: message.largest });
+        worker.terminate();
       } else if (message.type === 'fatal') {
         clearTimeout(timeout);
         reject(new Error(message.error));
@@ -57,6 +62,7 @@ async function makeFixture() {
   await fs.promises.writeFile(path.join(directory, 'README'), Buffer.alloc(20, 1));
   await fs.promises.writeFile(path.join(directory, 'report.TXT'), Buffer.alloc(80, 2));
   await fs.promises.writeFile(path.join(directory, 'archive.zip'), Buffer.alloc(160, 3));
+  await fs.promises.link(path.join(directory, 'archive.zip'), path.join(directory, 'archive-hard-link.zip'));
   await fs.promises.writeFile(path.join(directory, 'alpha', 'data.json'), Buffer.alloc(40, 4));
   await fs.promises.writeFile(path.join(directory, 'alpha', 'nested', 'image.png'), Buffer.alloc(120, 5));
   return directory;
@@ -86,7 +92,7 @@ test('the filesystem adapter discovers at least one readable root', async () => 
 test('a real scan aggregates files, descendants, and per-directory extensions', async (t) => {
   const fixture = await makeFixture();
   t.after(() => fs.promises.rm(fixture, { recursive: true, force: true }));
-  const { nodes, largest } = await runScan(fixture);
+  const { nodes, largest, extensionLargest } = await runScan(fixture);
   const values = [...nodes.values()];
   const root = values.find((node) => node.parentId === null);
   const alpha = values.find((node) => node.name === 'alpha');
@@ -106,8 +112,11 @@ test('a real scan aggregates files, descendants, and per-directory extensions', 
   assert.ok(values.every((node) => node.complete));
   assert.deepEqual(root.extensions.map((group) => group.extension).sort(), ['(no extension)', 'txt', 'zip']);
   assert.equal(root.extensions.find((group) => group.extension === 'txt').logical, 80);
-  assert.equal(largest[0].name, 'archive.zip');
+  assert.equal(largest[0].logical, 160);
   assert.equal(largest.length, 5);
+  assert.equal(extensionLargest.length, 1);
+  assert.equal(extensionLargest[0].logical, 160);
+  assert.equal(extensionLargest[0].extension, 'zip');
 });
 
 test('a cancelled scan sends no completed aggregate and exits quietly', async (t) => {

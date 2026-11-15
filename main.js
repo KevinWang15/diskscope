@@ -53,6 +53,11 @@ function stopWorker(jobId, terminate = false) {
   const scan = scans.get(jobId);
   if (!scan) return;
   scan.cancelled = true;
+  for (const request of scan.pendingLargest.values()) {
+    clearTimeout(request.timer);
+    request.resolve([]);
+  }
+  scan.pendingLargest.clear();
   scan.worker.postMessage({ type: 'cancel', jobId });
   if (terminate) scan.worker.terminate();
   else {
@@ -60,6 +65,21 @@ function stopWorker(jobId, terminate = false) {
     timer.unref();
   }
   scans.delete(jobId);
+}
+
+function getLargestFiles(jobId, extension) {
+  const scan = scans.get(jobId);
+  if (!scan || !scan.complete || typeof extension !== 'string') return Promise.resolve([]);
+  const requestId = scan.nextLargestRequestId++;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      scan.pendingLargest.delete(requestId);
+      reject(new Error('The largest-files request timed out.'));
+    }, 10000);
+    timer.unref();
+    scan.pendingLargest.set(requestId, { resolve, reject, timer });
+    scan.worker.postMessage({ type: 'largest', jobId, requestId, extension });
+  });
 }
 
 async function startScan(event, target, options = {}) {
@@ -81,15 +101,21 @@ async function startScan(event, target, options = {}) {
       largestLimit: 100
     }
   });
-  const scan = { worker, window, directory, cancelled: false };
+  const scan = { worker, window, directory, cancelled: false, complete: false, pendingLargest: new Map(), nextLargestRequestId: 1 };
   scans.set(jobId, scan);
 
   worker.on('message', (message) => {
     if (message.jobId !== jobId || !scans.has(jobId)) return;
-    if (message.type === 'batch') send(window, 'scan:batch', message);
+    if (message.type === 'largest') {
+      const request = scan.pendingLargest.get(message.requestId);
+      if (!request) return;
+      clearTimeout(request.timer);
+      scan.pendingLargest.delete(message.requestId);
+      request.resolve(message.largest);
+    } else if (message.type === 'batch') send(window, 'scan:batch', message);
     else if (message.type === 'complete') {
+      scan.complete = true;
       send(window, 'scan:state', { jobId, status: 'complete', directory, largest: message.largest });
-      scans.delete(jobId);
     } else if (message.type === 'cancelled') {
       send(window, 'scan:state', { jobId, status: 'cancelled', directory });
       stopWorker(jobId, true);
@@ -192,6 +218,7 @@ app.whenReady().then(() => {
     stopWorker(jobId);
     return true;
   });
+  ipcMain.handle('scan:largest', (_event, jobId, extension) => getLargestFiles(jobId, extension));
   ipcMain.handle('file:reveal', async (_event, target) => {
     shell.showItemInFolder(validTarget(target));
     return true;
