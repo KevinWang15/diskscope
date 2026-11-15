@@ -16,7 +16,7 @@
         <div class="menu-root"><button class="menu-button" data-menu="view">View</button></div>
         <div class="menu-root"><button class="menu-button" data-menu="tools">Tools</button></div>
         <div class="menu-root"><button class="menu-button" data-menu="help">Help</button></div>
-        <span class="brand"><i data-lucide="scan-search"></i> DiskScope</span>
+        <span class="brand"><img class="brand-logo" src="../assets/icon.png" alt=""> DiskScope</span>
       </nav>
       <div id="menu-popover" class="menu-popover hidden" role="menu"></div>
       <div class="toolbar" role="toolbar" aria-label="Scan tools">
@@ -48,8 +48,8 @@
       <section class="upper-panes">
         <section class="panel directory-panel" aria-label="Directory analysis">
           <div class="panel-tabs">
-            <button id="all-files-tab" class="panel-tab active" title="Directory tree"><i data-lucide="folder-tree"></i> All Files</button>
-            <button id="largest-files-tab" class="panel-tab" title="Largest files in this scan"><i data-lucide="list-ordered"></i> Largest Files</button>
+            <button id="all-files-tab" class="panel-tab active" title="Directory tree"><i data-lucide="folder-tree"></i> <span id="all-files-label">All Files</span></button>
+            <button id="largest-files-tab" class="panel-tab" title="Largest files in this scan"><i data-lucide="list-ordered"></i> <span id="largest-files-label">Largest Files</span></button>
             <span id="root-summary" class="panel-summary"></span>
           </div>
           <div id="directory-container" class="data-view">
@@ -75,17 +75,15 @@
           <div class="panel-tabs"><span class="panel-tab active"><i data-lucide="blocks"></i> Extensions</span><span id="extension-count" class="panel-summary"></span></div>
           <div class="data-header extension-grid"><span>Extension</span><span>Color</span><span>Description</span><span>Bytes</span><span>%</span></div>
           <div id="extension-scroll" class="virtual-scroll"><div id="extension-rows"></div></div>
-          <div id="extension-detail" class="selection-detail"><span class="muted">Select an extension to highlight matching files.</span></div>
+          <div id="extension-detail" class="selection-detail"><span class="muted">Select an extension to show only matching files.</span></div>
         </section>
       </section>
 
       <section class="panel treemap-panel" aria-label="Treemap analysis">
         <div class="treemap-toolbar">
-          <span class="treemap-title"><i data-lucide="layout-dashboard"></i> Treemap</span>
-          <span id="treebox-engine" class="component-badge" title="Layout, painting, and navigation are powered by the locally installed Treebox component">Treebox</span>
           <span id="breadcrumb" class="breadcrumb">Waiting for a scan</span>
           <span id="hover-detail" class="hover-detail"></span>
-          <button id="clear-selection" class="small-button" title="Clear extension highlight" disabled><i data-lucide="x"></i> Clear highlight</button>
+          <button id="clear-selection" class="small-button" title="Clear extension filter" disabled><i data-lucide="x"></i> Clear filter</button>
         </div>
         <div id="treemap" class="treemap-canvas">
           <div id="empty-state" class="empty-state">

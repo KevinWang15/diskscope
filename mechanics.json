@@ -40,12 +40,13 @@
     "hardLinkDeduplication": false
   },
   "treemap": {
-    "library": "@kevinwang15/treebox@0.3.x",
+    "library": "@kevinwang15/treebox@0.4.x",
     "maxDepth": 6,
     "gap": 2,
     "cornerRadius": 0,
     "selectionDragThreshold": 20,
     "fileGrouping": "direct files grouped by case-insensitive extension per directory",
+    "extensionFilter": "directory hierarchy, sizes, counts, treemap, and largest-files rows limited to the selected extension",
     "layout": "Treebox weighted layout",
     "unverifiedOriginalAlgorithms": ["rows", "squarified", "hilbert", "moore"]
   },

@@ -17,6 +17,11 @@
     extensions: new Map(),
     sortedExtensions: [],
     highlightExtension: null,
+    highlightTotals: null,
+    pendingExtension: null,
+    filtering: false,
+    filterRequest: 0,
+    filterLockUntil: 0,
     currentTab: 'all',
     largest: [],
     sortKey: 'percentage',
@@ -136,8 +141,29 @@
     return gradient;
   }
 
+  function nodeMetric(node, metric) {
+    if (state.highlightTotals) return state.highlightTotals.get(node?.id)?.[metric] || 0;
+    return node?.[metric] || 0;
+  }
+
   function nodeSize(node) {
-    return node ? node[METRIC()] || 0 : 0;
+    return nodeMetric(node, METRIC());
+  }
+
+  function nodeFileCount(node) {
+    if (state.highlightTotals) return state.highlightTotals.get(node?.id)?.count || 0;
+    return node?.fileCount || 0;
+  }
+
+  function nodeDirectoryCount(node) {
+    if (state.highlightTotals) return state.highlightTotals.get(node?.id)?.directoryCount || 0;
+    return node?.directoryCount || 0;
+  }
+
+  function visibleChildren(node) {
+    return [...node.children]
+      .map((childId) => state.nodes.get(childId))
+      .filter((child) => child && (!state.highlightTotals || nodeFileCount(child) > 0));
   }
 
   function selectedNode() {
@@ -160,8 +186,8 @@
     const key = state.sortKey;
     let difference = 0;
     if (key === 'name') difference = left.name.localeCompare(right.name, undefined, { numeric: true });
-    else if (key === 'files') difference = (left.fileCount || 0) - (right.fileCount || 0);
-    else if (key === 'logical' || key === 'physical') difference = (left[key] || 0) - (right[key] || 0);
+    else if (key === 'files') difference = nodeFileCount(left) - nodeFileCount(right);
+    else if (key === 'logical' || key === 'physical') difference = nodeMetric(left, key) - nodeMetric(right, key);
     else difference = nodeSize(left) - nodeSize(right);
     if (difference === 0) difference = left.name.localeCompare(right.name);
     return state.sortAscending ? difference : -difference;
@@ -171,10 +197,10 @@
     const rows = [];
     function visit(id) {
       const node = state.nodes.get(id);
-      if (!node) return;
+      if (!node || (state.highlightTotals && id !== state.rootId && nodeFileCount(node) === 0)) return;
       rows.push(node);
       if (!state.expanded.has(id)) return;
-      const children = [...node.children].map((childId) => state.nodes.get(childId)).filter(Boolean).sort(compareNodes);
+      const children = visibleChildren(node).sort(compareNodes);
       for (const child of children) visit(child.id);
     }
     if (state.rootId !== null) visit(state.rootId);
@@ -193,22 +219,25 @@
     const html = [];
     for (let index = first; index < last; index += 1) {
       const node = rows[index];
-      const hasChildren = node.children.length > 0;
+      const hasChildren = visibleChildren(node).length > 0;
       const expanded = state.expanded.has(node.id);
       const parent = state.nodes.get(node.parentId);
+      const root = state.nodes.get(state.rootId);
+      const physical = nodeMetric(node, 'physical');
+      const logical = nodeMetric(node, 'logical');
       const percentage = parent ? nodeSize(node) / Math.max(1, nodeSize(parent)) : 1;
-      const rootPercentage = nodeSize(node) / Math.max(1, nodeSize(state.nodes.get(state.rootId)));
+      const rootPercentage = root?.complete ? nodeSize(node) / Math.max(1, nodeSize(root)) : null;
       html.push(`<div class="directory-row${node.id === state.selectedId ? ' selected' : ''}${node.error ? ' partial' : ''}" data-id="${node.id}" style="top:${index * ROW_HEIGHT}px;position:absolute;left:0;right:0" title="${escapeHtml(node.path)}">
         <span class="tree-name" style="--indent:${node.depth}">
           <button class="tree-toggle${hasChildren ? '' : ' placeholder'}" data-toggle="${node.id}" tabindex="-1" aria-label="${expanded ? 'Collapse' : 'Expand'} ${escapeHtml(node.name)}"><i data-lucide="chevron-${expanded ? 'down' : 'right'}"></i></button>
           <i data-lucide="${hasChildren ? (expanded ? 'folder-open' : 'folder') : 'folder'}"></i>
-          <span class="name-label">${escapeHtml(node.name)}</span>${node.error ? '<i data-lucide="triangle-alert" class="error-mark"></i>' : ''}
+          <span class="name-label">${escapeHtml(node.name)}</span>${node.error ? `<span class="error-mark" role="img" aria-label="${escapeHtml(node.error)}" title="${escapeHtml(node.error)}"><i data-lucide="triangle-alert"></i></span>` : ''}
         </span>
         <span><span class="proportion-track"><span class="proportion-fill" style="width:${Math.min(100, percentage * 100).toFixed(2)}%"></span></span></span>
-        <span>${formatPercent(rootPercentage)}</span>
-        <span title="${formatNumber(node.physical)} bytes">${formatBytes(node.physical)}${node.complete ? '' : '…'}</span>
-        <span title="${formatNumber(node.logical)} bytes">${formatBytes(node.logical)}${node.complete ? '' : '…'}</span>
-        <span>${node.complete ? formatNumber(node.fileCount) : '…'}</span>
+        <span>${rootPercentage === null ? '…' : formatPercent(rootPercentage)}</span>
+        <span title="${formatNumber(physical)} bytes">${formatBytes(physical)}${node.complete ? '' : '…'}</span>
+        <span title="${formatNumber(logical)} bytes">${formatBytes(logical)}${node.complete ? '' : '…'}</span>
+        <span>${node.complete ? formatNumber(nodeFileCount(node)) : '…'}</span>
       </div>`);
     }
     $('#directory-rows').innerHTML = html.join('');
@@ -248,13 +277,16 @@
     const entire = $('#extension-rows');
     entire.style.position = 'relative';
     entire.style.height = `${rows.length * ROW_HEIGHT}px`;
+    entire.setAttribute('aria-busy', String(state.filtering));
     const first = Math.max(0, Math.floor(top / ROW_HEIGHT) - 5);
     const last = Math.min(rows.length, Math.ceil((top + scroll.clientHeight) / ROW_HEIGHT) + 5);
     const total = [...state.extensions.values()].reduce((sum, group) => sum + (group[METRIC()] || 0), 0);
     const html = [];
     for (let index = first; index < last; index += 1) {
       const group = rows[index];
-      html.push(`<div class="extension-row${group.extension === state.highlightExtension ? ' selected' : ''}" data-extension="${escapeHtml(group.extension)}" style="top:${index * ROW_HEIGHT}px;position:absolute;left:0;right:0" title="${escapeHtml(extensionDescriptions[group.extension] || `${group.extension.toUpperCase()} files`)}">
+      const selected = group.extension === state.highlightExtension || group.extension === state.pendingExtension;
+      const pending = group.extension === state.pendingExtension;
+      html.push(`<div class="extension-row${selected ? ' selected' : ''}${pending ? ' pending' : ''}" data-extension="${escapeHtml(group.extension)}" style="top:${index * ROW_HEIGHT}px;position:absolute;left:0;right:0" role="button" tabindex="0" aria-pressed="${selected}" aria-busy="${pending}" aria-label="Filter ${escapeHtml(displayExtension(group.extension))} files" title="${escapeHtml(extensionDescriptions[group.extension] || `${group.extension.toUpperCase()} files`)}">
         <span>${escapeHtml(displayExtension(group.extension))}</span>
         <span><span class="color-swatch" style="background:${colorForExtension(group.extension)}"></span></span>
         <span>${escapeHtml(extensionDescriptions[group.extension] || `${group.extension.toUpperCase()} files`)}</span>
@@ -264,32 +296,42 @@
     }
     entire.innerHTML = html.join('');
     $('#extension-count').textContent = `${rows.length} types`;
-    $('#clear-selection').disabled = !state.highlightExtension;
+    $('#clear-selection').disabled = !(state.highlightExtension || state.pendingExtension);
   }
 
   function renderLargest() {
     const container = $('#largest-rows');
-    if (!state.largest.length) {
-      container.innerHTML = `<div class="empty-list">${state.scanning ? 'The largest-files ranking is available when the scan completes.' : 'No regular files were found.'}</div>`;
+    const files = state.highlightExtension
+      ? state.largest.filter((file) => file.extension === state.highlightExtension)
+      : state.largest;
+    if (!files.length) {
+      const message = state.scanning
+        ? 'The largest-files ranking is available when the scan completes.'
+        : state.highlightExtension ? 'No matching files appear in the current largest-files ranking.' : 'No regular files were found.';
+      container.innerHTML = `<div class="empty-list">${message}</div>`;
       return;
     }
-    container.innerHTML = state.largest.map((file) => `<div class="largest-row" data-path="${escapeHtml(file.path)}" data-extension="${escapeHtml(file.extension)}" title="${escapeHtml(file.path)} — double-click to open">
+    container.innerHTML = files.map((file) => `<div class="largest-row" data-path="${escapeHtml(file.path)}" data-extension="${escapeHtml(file.extension)}" title="${escapeHtml(file.path)} — double-click to open">
       <span>${escapeHtml(file.name)}</span><span>${escapeHtml(file.path.slice(0, -file.name.length).replace(/[\\/]$/, ''))}</span><span>${formatBytes(file.physical)}</span><span>${formatBytes(file.logical)}</span><span>${escapeHtml(displayExtension(file.extension))}</span>
     </div>`).join('');
   }
 
   function updateSelectionDetail() {
     const detail = $('#extension-detail');
-    if (state.highlightExtension) {
+    if (state.pendingExtension) {
+      const label = selectedExtensionLabel();
+      const message = state.scanning ? `${label} filter will be applied when the scan finishes` : `Applying ${label} filter…`;
+      detail.innerHTML = `<div class="detail-content"><strong>${escapeHtml(label)}</strong><span>${escapeHtml(message)}</span></div>`;
+    } else if (state.highlightExtension) {
       const group = state.extensions.get(state.highlightExtension);
       if (group) {
-        detail.innerHTML = `<div class="detail-content"><strong>${escapeHtml(displayExtension(group.extension))} · ${formatBytes(group[METRIC()], true)}</strong><span>${formatNumber(group.count)} files · ${escapeHtml(extensionDescriptions[group.extension] || 'Matching treemap leaves are highlighted')}</span></div>`;
+        detail.innerHTML = `<div class="detail-content"><strong>${escapeHtml(displayExtension(group.extension))} · ${formatBytes(group[METRIC()], true)}</strong><span>${formatNumber(group.count)} files · ${escapeHtml(extensionDescriptions[group.extension] || 'Only matching files are shown')}</span></div>`;
       }
     } else {
       const node = selectedNode();
       detail.innerHTML = node
-        ? `<div class="detail-content"><strong>${escapeHtml(node.name)} · ${formatBytes(nodeSize(node), true)}${node.complete ? '' : ' (partial)'}</strong><span>${formatNumber(node.fileCount)} files · ${formatNumber(node.directoryCount)} folders${node.error ? ` · ${escapeHtml(node.error)}` : ''}</span></div>`
-        : '<span class="muted">Select an extension to highlight matching files.</span>';
+        ? `<div class="detail-content"><strong>${escapeHtml(node.name)} · ${formatBytes(nodeSize(node), true)}${node.complete ? '' : ' (partial)'}</strong><span>${formatNumber(nodeFileCount(node))} files · ${formatNumber(nodeDirectoryCount(node))} folders${node.error ? ` · ${escapeHtml(node.error)}` : ''}</span></div>`
+        : '<span class="muted">Select an extension to show only matching files.</span>';
     }
   }
 
@@ -306,7 +348,6 @@
   function selectDirectory(id, options = {}) {
     if (!state.nodes.has(id)) return;
     state.selectedId = id;
-    state.highlightExtension = options.keepExtension ? state.highlightExtension : null;
     expandAncestors(id);
     renderDirectoryRows();
     renderExtensions();
@@ -322,25 +363,99 @@
     }
   }
 
-  function selectExtension(extension) {
-    if (!state.extensions.has(extension)) return;
-    state.highlightExtension = state.highlightExtension === extension ? null : extension;
-    renderExtensions();
-    updateSelectionDetail();
-    if (state.treebox) state.treebox.repaint();
-    if (state.highlightExtension) showToast(`Highlighting ${displayExtension(extension)} files in the treemap`, 1800);
+  function selectedExtensionLabel() {
+    const extension = state.pendingExtension || state.highlightExtension;
+    return extension === EMPTY_EXTENSION ? 'Extensionless' : displayExtension(extension);
   }
 
-  function scheduleUiUpdate() {
-    if (state.uiTimer) return;
-    state.uiTimer = setTimeout(() => {
+  function updateViewLabels() {
+    const label = state.highlightExtension
+      ? (state.highlightExtension === EMPTY_EXTENSION ? 'Extensionless' : displayExtension(state.highlightExtension))
+      : null;
+    $('#all-files-label').textContent = label ? `All ${label} Files` : 'All Files';
+    $('#largest-files-label').textContent = label ? `Largest ${label} Files` : 'Largest Files';
+  }
+
+  function renderFilteredViews() {
+    renderDirectoryRows();
+    renderExtensions();
+    renderLargest();
+    updateSelectionDetail();
+    updateStatus();
+    scheduleTreeBuild(true);
+  }
+
+  function queueExtensionFilter(extension) {
+    state.pendingExtension = state.pendingExtension === extension ? null : extension;
+    updateViewLabels();
+    renderExtensions();
+    updateSelectionDetail();
+    if (state.pendingExtension) showToast(`${selectedExtensionLabel()} filter will be applied when the scan finishes`, 2500);
+  }
+
+  function beginExtensionFilter(extension) {
+    const request = ++state.filterRequest;
+    state.filtering = true;
+    state.pendingExtension = extension;
+    updateViewLabels();
+    renderExtensions();
+    updateSelectionDetail();
+    setStatus(`Filtering ${selectedExtensionLabel()} files…`, 'loader-circle');
+    requestAnimationFrame(() => setTimeout(() => {
+      if (request !== state.filterRequest) return;
+      try {
+        const totals = calculateExtensionTotals(extension);
+        if (request !== state.filterRequest) return;
+        state.highlightExtension = extension;
+        state.highlightTotals = totals;
+        state.pendingExtension = null;
+        state.filtering = false;
+        state.filterLockUntil = performance.now() + 300;
+        updateViewLabels();
+        renderFilteredViews();
+        setStatus('Ready', 'check-circle-2');
+        showToast(`Showing only ${selectedExtensionLabel()} files`, 1800);
+      } catch (error) {
+        state.pendingExtension = null;
+        state.filtering = false;
+        state.filterLockUntil = performance.now() + 300;
+        updateViewLabels();
+        renderExtensions();
+        updateSelectionDetail();
+        setStatus('Ready', 'check-circle-2');
+        showToast(`Could not apply the extension filter: ${error.message}`, 5000);
+      }
+    }, 0));
+  }
+
+  function selectExtension(extension, toggle = true) {
+    if (!state.extensions.has(extension) || state.filtering || performance.now() < state.filterLockUntil) return;
+    if (state.scanning) {
+      queueExtensionFilter(extension);
+      return;
+    }
+    if (toggle && state.highlightExtension === extension) {
+      clearHighlight();
+      return;
+    }
+    if (state.highlightExtension !== extension) beginExtensionFilter(extension);
+  }
+
+  function scheduleUiUpdate(immediate = false) {
+    const update = () => {
       state.uiTimer = null;
       sortExtensions();
       renderDirectoryRows();
       renderExtensions();
       updateSelectionDetail();
       updateStatus();
-    }, 130);
+    };
+    if (immediate) {
+      clearTimeout(state.uiTimer);
+      update();
+      return;
+    }
+    if (!state.uiTimer) state.uiTimer = setTimeout(update, 130);
   }
 
   function sortExtensions() {
@@ -389,20 +504,48 @@
         for (const child of root.children) state.expanded.add(child);
       }
     }
-    if (state.highlightExtension && !state.extensions.has(state.highlightExtension)) state.highlightExtension = null;
+    if (state.highlightExtension && !state.extensions.has(state.highlightExtension)) clearHighlight();
     scheduleTreeBuild();
     scheduleUiUpdate();
+  }
+
+  function calculateExtensionTotals(extension) {
+    const totals = new Map();
+    const nodes = [...state.nodes.values()].reverse();
+    for (const node of nodes) {
+      let logical = 0;
+      let physical = 0;
+      let count = 0;
+      let directoryCount = 0;
+      for (const group of node.extensions || []) {
+        if (group.extension !== extension) continue;
+        logical += group.logical || 0;
+        physical += group.physical || 0;
+        count += group.count || 0;
+      }
+      for (const childId of node.children) {
+        const child = totals.get(childId);
+        if (!child) continue;
+        logical += child.logical;
+        physical += child.physical;
+        count += child.count;
+        if (child.count > 0) directoryCount += child.directoryCount + 1;
+      }
+      totals.set(node.id, { logical, physical, count, directoryCount });
+    }
+    return totals;
   }
 
   function buildDirectoryItem(node, level) {
     const children = [];
     if (level < state.settings.maxDepth) {
-      const descendants = [...node.children].map((id) => state.nodes.get(id)).filter(Boolean).sort((a, b) => nodeSize(b) - nodeSize(a));
+      const descendants = visibleChildren(node).sort((a, b) => nodeSize(b) - nodeSize(a));
       for (const child of descendants) {
         const item = buildDirectoryItem(child, level + 1);
         if (item) children.push(item);
       }
       for (const group of node.extensions || []) {
+        if (state.highlightExtension && group.extension !== state.highlightExtension) continue;
         const weight = group[METRIC()] || 0;
         if (weight <= 0) continue;
         children.push({
@@ -412,7 +555,8 @@
         });
       }
     }
-    const ownSize = node[METRIC()] || 0;
+    const ownSize = nodeSize(node);
+    if (state.highlightTotals && node.id !== state.rootId && nodeFileCount(node) === 0) return null;
     if (!children.length && ownSize <= 0 && !node.complete) return null;
     const item = {
       kind: 'directory', nodeId: node.id, text: node.name,
@@ -443,6 +587,7 @@
     const root = state.nodes.get(state.rootId);
     if (!root) return;
     state.treeItems = new Map();
+    if (!state.highlightExtension) state.highlightTotals = null;
     const rootItem = buildDirectoryItem(root, 0);
     const data = rootItem ? (rootItem.children || [rootItem]) : [];
     const oldZoom = state.activeTreeNodeId;
@@ -492,7 +637,7 @@
         if (payload.kind === 'extension') {
           $('#hover-detail').textContent = `${payload.text.replace('\n', ' · ')} · ${formatNumber(payload.count)} files in ${node?.name || ''}`;
         } else if (node) {
-          $('#hover-detail').textContent = `${formatBytes(nodeSize(node))} · ${formatNumber(node.fileCount)} files`;
+          $('#hover-detail').textContent = `${formatBytes(nodeSize(node))} · ${formatNumber(nodeFileCount(node))} files`;
         }
       } else $('#hover-detail').textContent = '';
     } else if (type === 'zoom') {
@@ -523,7 +668,13 @@
     state.selectedId = null;
     state.activeTreeNodeId = null;
     state.highlightExtension = null;
+    state.highlightTotals = null;
+    state.pendingExtension = null;
+    state.filtering = false;
+    state.filterRequest += 1;
+    state.filterLockUntil = 0;
     state.hoverItem = null;
+    updateViewLabels();
     state.largest = [];
     state.progress = { totalLogical: 0, totalPhysical: 0, totalFiles: 0, totalDirectories: 0, totalErrors: 0 };
     state.treeDirty = false;
@@ -569,6 +720,10 @@
     const jobId = state.jobId;
     await window.diskScope.cancelScan(jobId);
     state.scanning = false;
+    state.pendingExtension = null;
+    updateViewLabels();
+    renderExtensions();
+    updateSelectionDetail();
     $('#stop-button').disabled = true;
     $('#refresh-button').disabled = false;
     $('#scan-overlay').classList.add('hidden');
@@ -578,6 +733,9 @@
 
   function onScanState(message) {
     if (message.jobId !== state.jobId) return;
+    const queuedExtension = message.status === 'complete' ? state.pendingExtension : null;
+    if (message.status !== 'complete') state.pendingExtension = null;
+    updateViewLabels();
     state.scanning = false;
     $('#stop-button').disabled = true;
     $('#refresh-button').disabled = false;
@@ -595,9 +753,10 @@
       showToast(message.error || 'The scan could not be completed.', 6500);
     }
     scheduleTreeBuild(true);
-    scheduleUiUpdate();
+    scheduleUiUpdate(true);
     renderLargest();
     updateStatus();
+    if (queuedExtension) selectExtension(queuedExtension, false);
   }
 
   function setStatus(text, icon) {
@@ -610,7 +769,7 @@
     const progress = state.progress;
     $('#scan-stats').textContent = `${formatNumber(progress.totalFiles)} files · ${formatBytes(progress[METRIC() === 'logical' ? 'totalLogical' : 'totalPhysical'])}${progress.totalErrors ? ` · ${progress.totalErrors} unreadable` : ''}`;
     const root = state.nodes.get(state.rootId);
-    $('#root-summary').textContent = root ? `${formatBytes(nodeSize(root))} in ${formatNumber(root.fileCount)} files` : '';
+    $('#root-summary').textContent = root ? `${formatBytes(nodeSize(root))} in ${formatNumber(nodeFileCount(root))} files` : '';
     $('#scan-overlay-text').textContent = `${formatNumber(progress.totalDirectories)} folders · ${formatNumber(progress.totalFiles)} files scanned`;
   }
 
@@ -653,7 +812,7 @@
       { label: 'Reveal selection in file manager', icon: 'folder-search', action: revealSelected },
       { label: 'Open selected folder', icon: 'external-link', action: openSelected },
       { divider: true },
-      { label: 'Clear extension highlight', icon: 'eraser', action: clearHighlight }
+      { label: 'Clear extension filter', icon: 'eraser', action: clearHighlight }
     ],
     view: [
       { label: 'Directory tree', icon: 'folder-tree', action: () => switchTab('all') },
@@ -690,10 +849,21 @@
   }
 
   function clearHighlight() {
+    const hadAppliedFilter = Boolean(state.highlightExtension);
+    state.filterRequest += 1;
+    state.filtering = false;
+    state.filterLockUntil = 0;
+    state.pendingExtension = null;
     state.highlightExtension = null;
+    state.highlightTotals = null;
+    updateViewLabels();
+    renderDirectoryRows();
     renderExtensions();
+    renderLargest();
     updateSelectionDetail();
-    state.treebox?.repaint();
+    updateStatus();
+    if (hadAppliedFilter) scheduleTreeBuild(true);
+    if (!state.scanning) setStatus('Ready', 'check-circle-2');
   }
 
   function closeMenus() {
@@ -770,21 +940,33 @@
       }
     });
     $('#directory-scroll').addEventListener('scroll', renderDirectoryRows, { passive: true });
+    $('#extension-rows').addEventListener('pointerdown', (event) => {
+      if (event.button !== 0 || event.pointerType === 'touch') return;
+      const row = event.target.closest('[data-extension]');
+      if (!row) return;
+      event.preventDefault();
+      selectExtension(row.dataset.extension);
+    });
     $('#extension-rows').addEventListener('click', (event) => {
       const row = event.target.closest('[data-extension]');
       if (row) selectExtension(row.dataset.extension);
+    });
+    $('#extension-rows').addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      const row = event.target.closest('[data-extension]');
+      if (!row) return;
+      event.preventDefault();
+      selectExtension(row.dataset.extension);
     });
     $('#extension-scroll').addEventListener('scroll', renderExtensions, { passive: true });
     $('#largest-rows').addEventListener('click', (event) => {
       const row = event.target.closest('[data-path]');
       if (!row) return;
-      state.highlightExtension = row.dataset.extension;
       const separator = Math.max(row.dataset.path.lastIndexOf('/'), row.dataset.path.lastIndexOf('\\'));
       const parent = row.dataset.path.slice(0, separator);
       const id = state.nodePaths.get(parent);
       if (id !== undefined) selectDirectory(id, { keepExtension: true });
-      renderExtensions();
-      updateSelectionDetail();
+      selectExtension(row.dataset.extension, false);
     });
     $('#largest-rows').addEventListener('dblclick', (event) => {
       const row = event.target.closest('[data-path]');
@@ -795,11 +977,7 @@
       const item = state.hoverItem;
       if (item.kind === 'extension') {
         state.selectedId = item.nodeId;
-        state.highlightExtension = item.extension;
-        renderExtensions();
-        renderDirectoryRows();
-        updateSelectionDetail();
-        state.treebox?.repaint();
+        selectExtension(item.extension, false);
       } else selectDirectory(item.nodeId, { zoom: false });
     });
 

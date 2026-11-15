@@ -35,7 +35,7 @@ svg { width: 16px; height: 16px; stroke-width: 1.75; flex: 0 0 auto; }
 .menu-button { border: 0; background: transparent; padding: 0 11px; font-size: 12px; cursor: default; }
 .menu-button:hover, .menu-button.open { background: var(--header-hover); }
 .brand { margin-left: auto; display: flex; align-items: center; gap: 7px; color: #bdc6cf; font-weight: 600; letter-spacing: .2px; }
-.brand svg { width: 15px; color: var(--accent); }
+.brand-logo { width: 18px; height: 18px; object-fit: contain; }
 .menu-popover { position: absolute; top: 27px; min-width: 230px; padding: 5px; background: #252b32; border: 1px solid #424b57; box-shadow: 0 8px 28px #0008; }
 .menu-popover button { width: 100%; display: flex; gap: 10px; align-items: center; border: 0; background: transparent; padding: 7px 9px; text-align: left; font-size: 12px; }
 .menu-popover button:hover { background: #345672; }
@@ -78,6 +78,7 @@ button.panel-tab:hover { background: #303841; }
 .directory-grid { display: grid; grid-template-columns: minmax(210px, 1fr) 108px 77px 97px 97px 57px; }
 .largest-grid { display: grid; grid-template-columns: minmax(145px, .9fr) minmax(130px, 1fr) 98px 98px 65px; }
 .virtual-scroll { flex: 1; min-height: 0; position: relative; overflow: auto; contain: strict; scrollbar-color: #4a535e #171c21; scrollbar-width: thin; }
+#directory-scroll:focus { outline: none; }
 #directory-spacer { position: relative; min-width: 650px; }
 #directory-rows { position: absolute; top: 0; left: 0; right: 0; }
 .directory-row { height: 24px; display: grid; grid-template-columns: minmax(210px, 1fr) 108px 77px 97px 97px 57px; align-items: center; border-bottom: 1px solid #232a31; color: #d8dde3; cursor: default; }
@@ -91,14 +92,17 @@ button.panel-tab:hover { background: #303841; }
 .tree-toggle.placeholder { visibility: hidden; }
 .tree-name > svg { width: 15px; height: 15px; color: #e2bd69; margin-right: 5px; }
 .tree-name .name-label { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.error-mark { color: var(--warning); margin-left: 5px; }
+.error-mark { display: flex; align-items: center; color: var(--warning); margin-left: 5px; }
+.error-mark svg { width: 15px; height: 15px; }
 .proportion-track { width: 68px; height: 10px; background: #11171c; border: 1px solid #3a424b; }
 .proportion-fill { height: 100%; display: block; background: #5f9ac4; }
 .extension-grid { display: grid; grid-template-columns: 61px 36px minmax(75px, 1fr) 77px 43px; font-size: 10px; }
 .extension-grid > span { padding: 7px 4px; }
-.extension-row { height: 24px; display: grid; grid-template-columns: 61px 36px minmax(75px, 1fr) 77px 43px; align-items: center; border-bottom: 1px solid #252c33; cursor: default; font-size: 11px; }
+.extension-row { height: 24px; display: grid; grid-template-columns: 61px 36px minmax(75px, 1fr) 77px 43px; align-items: center; border-bottom: 1px solid #252c33; cursor: pointer; font-size: 11px; }
 .extension-row:hover { background: #293946; }
+.extension-row:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .extension-row.selected { background: var(--selected); }
+.extension-row.pending { opacity: .75; cursor: progress; }
 .extension-row > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 4px; font-variant-numeric: tabular-nums; }
 .color-swatch { display: block; width: 17px; height: 11px; border: 1px solid #ffffff38; box-shadow: 0 0 0 1px #0003; }
 .selection-detail { min-height: 48px; flex: 0 0 auto; display: flex; align-items: center; padding: 7px 10px; border-top: 1px solid var(--border); background: #1d2329; font-size: 11px; line-height: 1.4; }
@@ -112,9 +116,6 @@ button.panel-tab:hover { background: #303841; }
 
 .treemap-panel { position: relative; }
 .treemap-toolbar { height: 30px; flex: 0 0 30px; display: flex; align-items: center; gap: 12px; background: #242a31; border-bottom: 1px solid #3a424b; padding: 0 8px; font-size: 11px; }
-.treemap-title { display: flex; gap: 6px; align-items: center; color: #dfe5eb; font-weight: 600; white-space: nowrap; }
-.treemap-title svg { width: 14px; color: var(--accent); }
-.component-badge { flex: 0 0 auto; padding: 1px 4px; border: 1px solid #46525e; border-radius: 2px; color: #95b4c9; font-size: 9px; letter-spacing: .05em; text-transform: uppercase; }
 .breadcrumb { color: #b1bdc9; max-width: 44%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .hover-detail { margin-left: auto; color: #a8b4c0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .small-button { display: flex; align-items: center; gap: 4px; border: 1px solid #46525e; border-radius: 2px; background: #2b333c; padding: 3px 6px; font-size: 10px; white-space: nowrap; }

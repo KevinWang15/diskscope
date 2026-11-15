@@ -2,7 +2,7 @@
 
 ## Reconstructed behavior
 
-DiskScope is an original, cross-platform implementation guided by the observed WinDirStat 2.9.3 interface. It links a hierarchical directory list, an extension aggregate list, and a weighted treemap. Selecting a directory updates the information shown across views; extension selection highlights matching treemap leaves. Clicking directory groups zooms into the treemap, while the wheel and Escape zoom out. Shift+Enter or Ctrl/Cmd-click opens a treemap item through Treebox's `open` event.
+DiskScope is an original, cross-platform implementation guided by the observed WinDirStat 2.9.3 interface. It links a hierarchical directory list, an extension aggregate list, and a weighted treemap. Selecting a directory updates the information shown across views; selecting an extension filters the directory hierarchy, treemap, and largest-files list to matching files and their ancestor directories. Filter selection paints pending feedback before one deferred aggregation pass, suppresses rapid duplicate requests, and queues selections made during an active scan until completion. Clicking directory groups zooms into the treemap, while the wheel and Escape zoom out. Shift+Enter or Ctrl/Cmd-click opens a treemap item through Treebox's `open` event.
 
 The scanner does not follow symbolic links. Dot entries are not returned by Node filesystem enumeration, and inaccessible descendants are retained as partial directories rather than aborting the whole scan. Files without an extension use the `(no extension)` group. Dotfiles with no other dot are also treated as extensionless. Extension matching is case-insensitive on every platform for consistent aggregation.
 
@@ -10,12 +10,12 @@ The scanner does not follow symbolic links. Dot entries are not returned by Node
 
 - **Logical size** is the file length reported by `stat.size`, summed over regular files.
 - **Physical size** uses `stat.blocks * 512` when the platform exposes allocated block counts. Windows Node builds normally omit this field, so logical size is the explicit fallback. The original Windows executable calls `GetCompressedFileSizeW` for compressed/allocated size; reproducing that native call exactly would require a platform-specific native helper and is not currently verified.
-- The treemap and extension percentages use the selected size metric. Empty files do not consume area. Each directory has leaves for its directly contained files, grouped by extension, plus child directory groups. A `[files]` weight is not added separately.
-- Directory sizes and file counts include descendants. The largest-files list retains the 100 largest logical-size entries using a bounded top-N collection.
+- The treemap and extension percentages use the selected size metric. Empty files do not consume area. Each directory has leaves for its directly contained files, grouped by extension, plus child directory groups. A `[files]` weight is not added separately. During extension filtering, non-matching leaves and directories without matching descendants are omitted, and directory sizes and counts are recalculated from matching files.
+- Directory sizes and file counts include descendants. The largest-files list retains the 100 largest logical-size entries using a bounded top-N collection; extension filtering limits that existing ranking to matching entries.
 
 ## Treemap painting
 
-Resting Treebox blocks use 82%-opaque gradient fills, allowing a subtle view of the underlying hierarchy. Highlighted fills are fully opaque, and Treebox's existing hover opacity and filter provide the pointer focus cue. Labels retain their original opacity because the transparency is applied only to the fill colors.
+Resting Treebox blocks use 82%-opaque gradient fills, allowing a subtle view of the underlying hierarchy. Extension filtering rebuilds the hierarchy with only matching files and their ancestor directories, so the visible treemap itself changes rather than relying on obscured leaf highlights. Treebox's existing hover opacity and filter provide the pointer focus cue. Labels retain their original opacity because the transparency is applied only to the fill colors.
 
 ## Performance and implementation choices
 
@@ -61,4 +61,4 @@ The original uses `FindFirstFileExW` on Windows, skips `.` and `..`, queries dri
 
 The interface uses neutral original styling and Lucide icons, not WinDirStat's icon resources. Sorting and resizing are supported for the principal columns, but arbitrary saved column layouts, localized resources, cleanup recipes, reports by email, and every original options dialog are outside the current implemented interface.
 
-Treebox 0.3.0 is installed from `@kevinwang15/treebox` under the MIT license and ships locally with the application. Its public constructor accepts weighted hierarchical data, a DOM element, style options, and an event handler; zoom, undo, resize, repaint, and destruction methods support the linked treemap display.
+Treebox 0.4.0 is installed from `@kevinwang15/treebox` under the MIT license and ships locally with the application. Its public constructor accepts weighted hierarchical data, item parts, a DOM element, style options, and an event handler; zoom, undo, resize, repaint, and destruction methods support the linked treemap display.

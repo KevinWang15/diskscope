@@ -12,7 +12,7 @@ DiskScope is an English-language Electron desktop application for exploring disk
 - `npm run dist` creates the current platform's distributable packages. The `dist:win`, `dist:mac`, and `dist:linux` scripts select a platform explicitly; macOS installers must be produced on macOS.
 - `electron . --screenshot shots/now.png` starts normally in a non-focus-stealing window, draws 120 animation frames, saves a screenshot, and exits. On Windows the window is explicitly lowered behind other windows; this lowering is not applied on macOS or Linux.
 
-Choose **Open** to analyze a folder, **F5** to rescan, and **Ctrl+.** to stop. Click directory groups to zoom into the treemap. Drag to zoom into a frame, use the wheel or Escape to zoom out, or use arrow keys and Enter on the focused canvas. Ctrl/Cmd-click and Shift+Enter open the active group. Selecting an extension highlights matching leaves.
+Choose **Open** to analyze a folder, **F5** to rescan, and **Ctrl+.** to stop. Click directory groups to zoom into the treemap. Drag to zoom into a frame, use the wheel or Escape to zoom out, or use arrow keys and Enter on the focused canvas. Ctrl/Cmd-click and Shift+Enter open the active group. Selecting an extension filters the directory tree, treemap, and largest-files view to matching files; clear the filter to restore all files. Pending filters show immediate busy feedback, and filters selected during a scan are queued until the scan finishes.
 
 ## Design
 

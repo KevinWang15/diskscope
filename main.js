@@ -152,6 +152,7 @@ function createWindow() {
     minHeight: 600,
     show: false,
     title: 'DiskScope',
+    icon: path.join(__dirname, 'assets', 'icon.png'),
     backgroundColor: '#111419',
     autoHideMenuBar: true,
     focusable: !screenshotMode || process.platform !== 'win32',

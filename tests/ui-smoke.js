@@ -61,13 +61,16 @@ async function run() {
   const expression = `(async () => {
     const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const assert = (condition, message) => { if (!condition) throw new Error(message); };
-    for (let attempt = 0; attempt < 300 && document.querySelector('#status-text')?.textContent !== 'Ready'; attempt += 1) await delay(100);
+    for (let attempt = 0; attempt < 300 && (document.querySelector('#status-text')?.textContent !== 'Ready' || document.querySelectorAll('.directory-row').length <= 1); attempt += 1) await delay(100);
     assert(document.querySelector('#status-text')?.textContent === 'Ready', 'The real scan did not complete');
     const directoryRows = document.querySelectorAll('.directory-row').length;
     const extensionRows = document.querySelectorAll('.extension-row').length;
     assert(directoryRows > 1, 'The directory tree is empty');
     assert(extensionRows > 0, 'The extension list is empty');
-    assert(document.querySelector('#treebox-engine')?.textContent === 'Treebox', 'The Treebox integration label is missing');
+    assert(!document.querySelector('.treemap-title') && !document.querySelector('#treebox-engine'), 'Unnecessary treemap labels are still present');
+    const directoryScroll = document.querySelector('#directory-scroll');
+    directoryScroll.focus();
+    assert(getComputedStyle(directoryScroll).outlineStyle === 'none', 'Directory focus outline covers the panel border');
     assert(typeof window.treebox === 'function', 'The local Treebox component is not loaded');
     assert(document.querySelector('#treemap canvas'), 'Treebox did not create a canvas');
 
@@ -75,12 +78,12 @@ async function run() {
     const secondDirectory = document.querySelectorAll('.directory-row')[1];
     const childName = secondDirectory.querySelector('.name-label').textContent;
     secondDirectory.click();
-    await delay(750);
+    for (let attempt = 0; attempt < 300 && !document.querySelector('#breadcrumb').textContent.includes(childName); attempt += 1) await delay(50);
     assert(document.querySelector('#breadcrumb').textContent.includes(childName), 'Directory selection did not zoom the treemap');
     const canvas = document.querySelector('#treemap canvas');
     canvas.focus();
     canvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-    await delay(750);
+    for (let attempt = 0; attempt < 300 && document.querySelector('#breadcrumb').textContent !== rootBreadcrumb; attempt += 1) await delay(50);
     assert(document.querySelector('#breadcrumb').textContent === rootBreadcrumb, 'Treemap Escape did not return to the root');
 
     const gradientColors = [];
@@ -103,18 +106,53 @@ async function run() {
       for (let attempt = 0; attempt < 300 && (!document.querySelector('#treemap canvas') || !document.querySelector('.extension-row')); attempt += 1) await delay(100);
       assert(document.querySelector('#treemap canvas'), 'The treemap did not finish rebuilding after the rescan');
 
-      document.querySelector('.extension-row').click();
+      const restingCanvas = document.querySelector('#treemap canvas');
+      restingCanvas.blur();
+      restingCanvas.dispatchEvent(new PointerEvent('pointerleave', { pointerId: 1, pointerType: 'mouse' }));
+      await delay(100);
+      const restingPixels = restingCanvas.getContext('2d').getImageData(0, 0, restingCanvas.width, restingCanvas.height).data;
+      const filterRow = document.querySelector('.extension-row');
+      const filterExtension = filterRow.dataset.extension;
+      const filterLabel = filterExtension === '(no extension)' ? 'Extensionless' : '.' + filterExtension;
+      const filteredBytes = filterRow.children[3].textContent;
+      assert(getComputedStyle(filterRow).cursor === 'pointer', 'The extension row does not look clickable');
+      filterRow.click();
+      document.querySelector('.extension-row.selected').click();
       assert(document.querySelector('.extension-row.selected'), 'Extension selection did not become active');
-      assert(!document.querySelector('#clear-selection').disabled, 'Clear highlight was not enabled');
+      assert(document.querySelector('#extension-rows').getAttribute('aria-busy') === 'true', 'The filter did not show immediate pending feedback');
+      assert(!document.querySelector('#clear-selection').disabled, 'Clear filter was not enabled');
+      assert(document.querySelector('#all-files-label').textContent === 'All Files', 'Pending feedback changed the directory tab before filtering');
+      assert(document.querySelector('#largest-files-label').textContent === 'Largest Files', 'Pending feedback changed the largest-files tab before filtering');
+      for (let attempt = 0; attempt < 300 && (document.querySelector('#extension-rows').getAttribute('aria-busy') === 'true' || document.querySelector('#all-files-label').textContent !== 'All ' + filterLabel + ' Files'); attempt += 1) await delay(50);
+      assert(document.querySelector('#all-files-label').textContent === 'All ' + filterLabel + ' Files', 'The directory tab did not show the extension filter');
+      assert(document.querySelector('#largest-files-label').textContent === 'Largest ' + filterLabel + ' Files', 'The largest-files tab did not show the extension filter');
+      assert(document.querySelector('#root-summary').textContent.startsWith(filteredBytes + ' in '), 'The filtered root size does not match the extension total: expected ' + filteredBytes + ', got ' + document.querySelector('#root-summary').textContent);
       await delay(100);
       assert(gradientColors.some(color => color.endsWith(', 1)')), 'The selected tile did not receive an opaque highlight');
+      const highlightedCanvas = document.querySelector('#treemap canvas');
+      const highlightedPixels = highlightedCanvas.getContext('2d').getImageData(0, 0, highlightedCanvas.width, highlightedCanvas.height).data;
+      assert(restingPixels.length === highlightedPixels.length, 'The highlight changed the canvas dimensions');
+      let changedPixels = 0;
+      for (let index = 0; index < restingPixels.length; index += 4) {
+        if (restingPixels[index] !== highlightedPixels[index] || restingPixels[index + 1] !== highlightedPixels[index + 1] || restingPixels[index + 2] !== highlightedPixels[index + 2]) changedPixels += 1;
+      }
+      const changedRatio = changedPixels / (restingPixels.length / 4);
+      assert(changedRatio > 0.01, 'Extension filtering barely changed the visible canvas: ' + (changedRatio * 100).toFixed(2) + '%');
+      document.querySelector('#largest-files-tab').click();
+      const filteredLargestRows = [...document.querySelectorAll('.largest-row')];
+      assert(filteredLargestRows.length > 0, 'The filtered largest-files view is empty');
+      assert(filteredLargestRows.every(row => row.dataset.extension === filterExtension), 'The largest-files view contains a non-matching extension');
+      document.querySelector('#all-files-tab').click();
 
       const currentCanvas = document.querySelector('#treemap canvas');
       currentCanvas.blur();
       currentCanvas.dispatchEvent(new PointerEvent('pointerleave', { pointerId: 1, pointerType: 'mouse' }));
-      gradientColors.length = 0;
+      await delay(100);
       document.querySelector('#clear-selection').click();
-      assert(!document.querySelector('.extension-row.selected'), 'Clear highlight left a selection active');
+      gradientColors.length = 0;
+      assert(!document.querySelector('.extension-row.selected'), 'Clear filter left a selection active');
+      assert(document.querySelector('#all-files-label').textContent === 'All Files', 'Clear filter did not restore the directory tab');
+      assert(document.querySelector('#largest-files-label').textContent === 'Largest Files', 'Clear filter did not restore the largest-files tab');
       await delay(250);
       const restingColors = gradientColors.filter(color => color.startsWith('rgba('));
       assert(restingColors.length > 0, 'The treemap did not repaint its resting colors');
@@ -137,9 +175,22 @@ async function run() {
     document.querySelector('#refresh-button').click();
     for (let attempt = 0; attempt < 300 && document.querySelector('#stop-button').disabled; attempt += 1) await delay(50);
     assert(!document.querySelector('#stop-button').disabled, 'The replacement scan did not start');
+    for (let attempt = 0; attempt < 300 && !document.querySelector('.extension-row'); attempt += 1) await delay(20);
+    const queuedRow = document.querySelector('.extension-row');
+    assert(queuedRow, 'No extension appeared during the replacement scan');
+    queuedRow.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerType: 'mouse' }));
+    assert(document.querySelector('.extension-row.pending'), 'Pointer-down did not queue the filter before a rerender');
+    assert(document.querySelector('#extension-detail').textContent.includes('when the scan finishes'), 'The queued filter explanation is missing');
+    assert(document.querySelector('#all-files-label').textContent === 'All Files', 'A queued filter changed the directory tab before completion');
+    assert(document.querySelector('#largest-files-label').textContent === 'Largest Files', 'A queued filter changed the largest-files tab before completion');
+    assert(!queuedRow.isConnected, 'The queued render did not replace the original row');
+    queuedRow.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 }));
+    assert(document.querySelector('.extension-row.selected'), 'A delayed click on the replaced row changed the selection');
     document.querySelector('#stop-button').click();
     for (let attempt = 0; attempt < 300 && document.querySelector('#status-text')?.textContent !== 'Stopped'; attempt += 1) await delay(50);
     assert(document.querySelector('#status-text')?.textContent === 'Stopped', 'Cancellation did not stop the replacement scan');
+    assert(!document.querySelector('.extension-row.pending'), 'Cancellation left a queued filter active');
+    assert(document.querySelector('#all-files-label').textContent === 'All Files', 'Cancellation did not restore the directory tab');
     return { scan: 'complete', directoryRows, extensionRows, largestRows, zoom: 'passed', escape: 'passed', highlight: 'passed', options: 'passed', cancellation: 'passed' };
   })()`;
   const evaluation = await call('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
