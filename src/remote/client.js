@@ -1,7 +1,7 @@
 'use strict';
 
 const { EventEmitter } = require('node:events');
-const { decodeConnectionBundle, encodeClientPin } = require('./bundle');
+const { decodeConnectionBundle, encodeClientPin, shortClientPin } = require('./bundle');
 const { createJsonLineTransport } = require('./protocol');
 const { connectMtls } = require('./mtls');
 
@@ -41,8 +41,20 @@ class RemoteScanClient extends EventEmitter {
     this.pingTimer.unref();
   }
 
-  static async connect({ bundleString, clientIdentity, timeoutMs = 8000 }) {
+  static async connect({ bundleString, clientIdentity, timeoutMs = 8000, skipPinPreflight = false }) {
     const bundle = typeof bundleString === 'string' ? decodeConnectionBundle(bundleString) : bundleString;
+    if (!skipPinPreflight && bundle.expectedClientPin && clientIdentity?.fingerprintBytes) {
+      const activePin = encodeClientPin(clientIdentity.fingerprintBytes);
+      if (bundle.expectedClientPin !== activePin) {
+        const err = new Error(
+          `Client Key mismatch: this Connection Bundle was generated for ${shortClientPin(bundle.expectedClientPin)}, ` +
+          `but this DiskScope session is using ${shortClientPin(activePin)}. ` +
+          'Restart diskscope-agent with the exact Client Key currently shown in Step 2 (and avoid clicking "New Key" after starting the agent).'
+        );
+        err.code = 'CLIENT_KEY_MISMATCH';
+        throw err;
+      }
+    }
     const { socket, host, port, auth } = await connectMtls({
       hosts: bundle.hosts,
       port: bundle.port,
@@ -60,11 +72,27 @@ class RemoteScanClient extends EventEmitter {
       return client;
     } catch (error) {
       client.dispose();
+      // If an older agent (or proxy) closed the TLS connection immediately after handshake
+      // without sending an explicit { t: 'err' } frame, translate the opaque close/reset
+      // into an actionable Client Key mismatch hint.
+      const msg = String(error?.message || '');
+      if (!error?.code && /closed|ECONNRESET|EPIPE|hang up/i.test(msg)) {
+        const friendly = new Error(
+          'The remote agent closed the connection right after the TLS 1.3 handshake. ' +
+          'This usually means a Client Key mismatch — make sure diskscope-agent was started with the exact Client Key currently shown in Step 2.'
+        );
+        friendly.code = 'CLIENT_KEY_MISMATCH';
+        throw friendly;
+      }
       throw error;
     }
   }
 
   handleMessage(message) {
+    if (message.t === 'err') {
+      this.handleDisconnect(message.message || 'Connection rejected by remote agent.', message.code || 'REMOTE_REJECTED');
+      return;
+    }
     if (message.t === 'res') {
       const entry = this.pending.get(message.id);
       if (!entry) return;
@@ -79,16 +107,18 @@ class RemoteScanClient extends EventEmitter {
     }
   }
 
-  handleDisconnect(reason) {
+  handleDisconnect(reason, code = null) {
     if (this.disposed) return;
     this.disposed = true;
     clearInterval(this.pingTimer);
     for (const entry of this.pending.values()) {
       clearTimeout(entry.timer);
-      entry.reject(new Error(reason));
+      const err = new Error(reason);
+      if (code) err.code = code;
+      entry.reject(err);
     }
     this.pending.clear();
-    this.emit('disconnect', { reason });
+    this.emit('disconnect', { reason, code });
   }
 
   request(op, params = {}, timeoutMs = 15000) {

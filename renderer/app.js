@@ -60,6 +60,15 @@
     extensionQuery: '',
     progress: { totalLogical: 0, totalPhysical: 0, totalFiles: 0, totalDirectories: 0, totalErrors: 0 },
     visibleRows: [],
+    visibleExtensionRows: [],
+    hoveredDirKey: null,
+    hoveredExtKey: null,
+    dirInteractUntil: 0,
+    extInteractUntil: 0,
+    lastDirSortAt: 0,
+    lastExtSortAt: 0,
+    liveDirOrder: new Map(),
+    liveExtOrder: [],
     treebox: null,
     treeItems: new Map(),
     activeTreeNodeId: null,
@@ -69,12 +78,18 @@
     pointerInTreemap: false,
     pointerDragging: false,
     pointerPos: { x: 0, y: 0 },
+    pointerClientPos: { x: 0, y: 0 },
     treeBuildTimer: null,
     treeDirty: false,
     uiTimer: null,
     columns: null,
     pendingDeleteItems: [],
     deleting: false,
+    staged: new Map(),
+    stagingQuery: '',
+    stagingSort: 'size',
+    stagingConfirming: false,
+    stagingDeleting: false,
     refreshingNodes: new Set(),
     settings: { ...DEFAULT_SETTINGS },
     screenshotMode: false,
@@ -163,6 +178,7 @@
         fullSize: node[metric()] || 0,
         logical: node.logical || 0,
         physical: node.physical || 0,
+        fileCount: node.fileCount || 0,
         isRoot: node.id === state.rootId
       };
     }
@@ -290,6 +306,9 @@
     copyPath,
     getSelectedItems,
     getRemovableTargets,
+    getStagingStatus: (...args) => getStagingStatus(...args),
+    stageItems: (...args) => stageItems(...args),
+    unstagePaths: (...args) => unstagePaths(...args),
     selectDirectory: (...args) => selectDirectory(...args),
     selectExtension: (...args) => selectExtension(...args),
     startScan: (...args) => startScan(...args),
@@ -342,9 +361,9 @@
   function scheduleUiUpdate(immediate = false) {
     const update = () => {
       state.uiTimer = null;
-      views.sortExtensions();
-      views.renderDirectoryRows();
-      views.renderExtensions();
+      views.sortExtensions(immediate);
+      views.renderDirectoryRows({ anchorScroll: true });
+      views.renderExtensions({ anchorScroll: true });
       views.updateSelectionDetail();
       updateSelectionStatusBar();
       updateStatus();
@@ -355,7 +374,7 @@
       update();
       return;
     }
-    if (!state.uiTimer) state.uiTimer = setTimeout(update, 130);
+    if (!state.uiTimer) state.uiTimer = setTimeout(update, 220);
   }
 
   function selectDirectory(id, options = {}) {
@@ -682,15 +701,16 @@
     }
     repairActiveAndSelection(fallbackNodeId);
     for (const id of reloadDirIds) views.ensureFilesLoaded(id);
-    views.sortExtensions();
-    views.renderDirectoryRows();
-    views.renderExtensions();
+    views.sortExtensions(true);
+    views.renderDirectoryRows({ anchorScroll: true });
+    views.renderExtensions({ anchorScroll: true });
     views.renderLargest();
     views.updateSelectionDetail();
     updateSelectionStatusBar();
     updateStatus();
     treemap.renderBreadcrumb(state.activeTreeNodeId);
     treemap.scheduleBuild(true);
+    updateStagingButton();
     updateToolbarControls();
   }
 
@@ -795,8 +815,17 @@
       if (kept.length) state.largestByExtension.set(ext, kept);
       else state.largestByExtension.delete(ext);
     }
+    let stagedChanged = false;
+    for (const stagedPath of [...state.staged.keys()]) {
+      if (isRemovedPath(stagedPath)) {
+        state.staged.delete(stagedPath);
+        stagedChanged = true;
+      }
+    }
+    if (stagedChanged) updateStagingButton();
 
     finalizeTreeMutation(affectedAncestors, fallbackNodeId);
+    if (stagedChanged && !$('#staging-modal').classList.contains('hidden')) renderStagingModal();
     return freedBytes;
   }
 
@@ -1065,6 +1094,371 @@
     }
   }
 
+  // Deletion Staging Queue (pure UI batch cleanup workflow)
+  function getStagingStatus(targetPath) {
+    if (!targetPath || !state.staged.size) return null;
+    if (state.staged.has(targetPath)) return 'direct';
+    for (const entry of state.staged.values()) {
+      if (entry.kind === 'dir' && F.isPathInside(targetPath, entry.path)) return 'covered';
+    }
+    return null;
+  }
+
+  function stagedItemMetrics(entry) {
+    const activeMetric = metric();
+    if (entry.kind === 'dir') {
+      const nodeId = state.nodePaths.get(entry.path);
+      const node = nodeId !== undefined ? state.nodes.get(nodeId) : null;
+      if (node) {
+        return {
+          logical: node.logical || 0,
+          physical: node.physical || 0,
+          fileCount: node.fileCount || 0,
+          size: node[activeMetric] || 0
+        };
+      }
+    }
+    return {
+      logical: entry.logical || 0,
+      physical: entry.physical || 0,
+      fileCount: entry.fileCount || 0,
+      size: entry[activeMetric] || 0
+    };
+  }
+
+  function stagedTotals() {
+    let dirs = 0;
+    let files = 0;
+    let totalSize = 0;
+    for (const entry of state.staged.values()) {
+      if (entry.kind === 'dir') dirs += 1;
+      else files += 1;
+      totalSize += stagedItemMetrics(entry).size;
+    }
+    return { count: state.staged.size, dirs, files, totalSize };
+  }
+
+  function updateStagingButton() {
+    const btn = $('#staging-button');
+    const badge = $('#staging-count-badge');
+    const label = $('#staging-button-label');
+    const { count, totalSize } = stagedTotals();
+    btn.classList.toggle('has-staged', count > 0);
+    badge.classList.toggle('hidden', count === 0);
+    badge.textContent = String(count);
+    label.textContent = count > 0 ? F.formatBytes(totalSize) : 'Staging';
+    btn.title = count > 0
+      ? `Deletion staging queue: ${count} item${count === 1 ? '' : 's'} (${F.formatBytes(totalSize)}) — Ctrl+Shift+D`
+      : 'Deletion staging queue (Ctrl+Shift+D)';
+  }
+
+  function refreshStagingDependents() {
+    updateStagingButton();
+    views.renderDirectoryRows();
+    views.renderLargest();
+    views.updateSelectionDetail();
+    if (!$('#staging-modal').classList.contains('hidden')) renderStagingModal();
+  }
+
+  function stageItems(rawItems) {
+    const targets = getRemovableTargets(rawItems);
+    if (!targets.length) {
+      showToast('The scan root cannot be staged for deletion.', 2500);
+      return;
+    }
+
+    let added = 0;
+    let alreadyCovered = 0;
+    let absorbed = 0;
+    let addedBytes = 0;
+
+    for (const item of targets) {
+      const existingStatus = getStagingStatus(item.path);
+      if (existingStatus === 'direct' || existingStatus === 'covered') {
+        alreadyCovered += 1;
+        continue;
+      }
+      if (item.kind === 'dir') {
+        for (const existingPath of [...state.staged.keys()]) {
+          if (F.isPathInside(existingPath, item.path)) {
+            state.staged.delete(existingPath);
+            absorbed += 1;
+          }
+        }
+      }
+      const entry = {
+        kind: item.kind,
+        name: item.name,
+        path: item.path,
+        logical: item.logical || 0,
+        physical: item.physical || 0,
+        fileCount: item.fileCount || 0,
+        extension: item.extension || F.EMPTY_EXTENSION,
+        error: null
+      };
+      state.staged.set(item.path, entry);
+      added += 1;
+      addedBytes += stagedItemMetrics(entry).size;
+    }
+
+    state.stagingConfirming = false;
+    refreshStagingDependents();
+
+    if (added > 0) {
+      const note = absorbed ? ` (merged ${absorbed} nested staged item${absorbed === 1 ? '' : 's'})` : '';
+      showToast(`Staged ${added} item${added === 1 ? '' : 's'} (${F.formatBytes(addedBytes)}) for deletion${note}`, 2600);
+    } else if (alreadyCovered > 0) {
+      showToast('Already staged for deletion', 1800);
+    }
+  }
+
+  function unstagePaths(paths, silent = false) {
+    let removed = 0;
+    for (const p of paths) {
+      if (state.staged.delete(p)) removed += 1;
+    }
+    if (!removed) return;
+    state.stagingConfirming = false;
+    refreshStagingDependents();
+    if (!silent) showToast(`Removed ${removed} item${removed === 1 ? '' : 's'} from staging`, 1800);
+  }
+
+  function clearStaging() {
+    if (!state.staged.size || state.stagingDeleting) return;
+    const count = state.staged.size;
+    state.staged.clear();
+    state.stagingConfirming = false;
+    refreshStagingDependents();
+    showToast(`Cleared ${count} staged item${count === 1 ? '' : 's'}`, 1800);
+  }
+
+  function toggleStageSelection(rawItems = getSelectedItems()) {
+    const removable = getRemovableTargets(rawItems);
+    if (!removable.length) return;
+    const allDirect = removable.every((item) => getStagingStatus(item.path) === 'direct');
+    if (allDirect) unstagePaths(removable.map((item) => item.path));
+    else stageItems(removable);
+  }
+
+  function buildStageMenuItem(rawItems, singleLabelKind = null) {
+    const removable = getRemovableTargets(rawItems);
+    if (!removable.length) {
+      return { label: singleLabelKind ? `Stage ${singleLabelKind} for deletion` : 'Stage for deletion', icon: 'archive-x', disabled: true };
+    }
+    const directPaths = removable.filter((item) => getStagingStatus(item.path) === 'direct').map((item) => item.path);
+    const unstaged = removable.filter((item) => !getStagingStatus(item.path));
+
+    if (removable.length === 1) {
+      const status = getStagingStatus(removable[0].path);
+      if (status === 'direct') {
+        return { label: 'Remove from staging', icon: 'x', action: () => unstagePaths([removable[0].path]) };
+      }
+      if (status === 'covered') {
+        return { label: 'Covered by staged parent folder', icon: 'archive-x', disabled: true };
+      }
+      return { label: singleLabelKind ? `Stage ${singleLabelKind} for deletion` : 'Stage for deletion', icon: 'archive-x', action: () => stageItems(removable) };
+    }
+
+    if (unstaged.length === 0 && directPaths.length > 0) {
+      return { label: `Remove ${directPaths.length} items from staging`, icon: 'x', action: () => unstagePaths(directPaths) };
+    }
+    if (unstaged.length === 0) {
+      return { label: 'All selected already covered in staging', icon: 'archive-x', disabled: true };
+    }
+    return {
+      label: unstaged.length === removable.length
+        ? `Stage ${unstaged.length} items for deletion`
+        : `Stage ${unstaged.length} remaining for deletion`,
+      icon: 'archive-x',
+      action: () => stageItems(unstaged)
+    };
+  }
+
+  function locateStagedItem(targetPath) {
+    closeStagingModal();
+    switchTab('all');
+    const dirId = state.nodePaths.get(targetPath);
+    if (dirId !== undefined) {
+      selectDirectory(dirId);
+      return;
+    }
+    const parentId = state.nodePaths.get(F.parentPathOf(targetPath));
+    if (parentId !== undefined) {
+      state.expanded.add(parentId);
+      views.ensureFilesLoaded(parentId);
+      selectDirectory(parentId, { zoom: false });
+      const fileKey = `file:${targetPath}`;
+      const match = state.visibleRows.find((r) => r.key === fileKey);
+      if (match) {
+        selectDirectoryRowEntry(match, { zoom: false });
+        views.revealSelectionInTree();
+      }
+    } else {
+      showToast('Item is outside the currently scanned folder.', 2400);
+    }
+  }
+
+  function renderStagingModal() {
+    const { count, dirs, files, totalSize } = stagedTotals();
+    const hostSuffix = isRemote() ? ` · Remote host: ${state.connection.hostname || state.connection.host}` : '';
+    $('#staging-modal-subtitle').textContent = count
+      ? `${count} item${count === 1 ? '' : 's'} queued for permanent removal${hostSuffix}`
+      : `Review staged folders and files before permanently deleting them${hostSuffix}.`;
+
+    const query = state.stagingQuery.trim().toLowerCase();
+    const items = [...state.staged.values()]
+      .map((entry) => ({ entry, metrics: stagedItemMetrics(entry) }))
+      .filter(({ entry }) => !query || entry.name.toLowerCase().includes(query) || entry.path.toLowerCase().includes(query));
+
+    items.sort((a, b) => {
+      if (state.stagingSort === 'name') return a.entry.name.localeCompare(b.entry.name, undefined, { numeric: true });
+      return (b.metrics.size - a.metrics.size) || a.entry.name.localeCompare(b.entry.name);
+    });
+
+    $('#staging-toolbar').classList.toggle('hidden', count === 0);
+    $('#staging-sort-label').textContent = state.stagingSort === 'size' ? 'Sort: Size' : 'Sort: Name';
+    $('#staging-clear-btn').disabled = count === 0 || state.stagingDeleting;
+    $('#staging-sort-btn').disabled = count < 2;
+
+    const listEl = $('#staging-list');
+    if (count === 0) {
+      listEl.innerHTML = `
+        <div class="staging-empty">
+          ${F.iconSvg('list-checks')}
+          <strong>Deletion staging queue is empty</strong>
+          <span>Right-click any folder, file, or treemap tile and choose <b>Stage for deletion</b> to collect items here before permanently removing them in one batch.</span>
+        </div>
+      `;
+    } else if (!items.length) {
+      listEl.innerHTML = `<div class="empty-list">No staged items match “${F.escapeHtml(state.stagingQuery.trim())}”.</div>`;
+    } else {
+      listEl.innerHTML = items.map(({ entry, metrics }) => {
+        const isFile = entry.kind === 'file';
+        const color = isFile ? F.colorForExtension(entry.extension) : '';
+        const meta = isFile
+          ? F.displayExtension(entry.extension)
+          : `${F.formatNumber(metrics.fileCount)} file${metrics.fileCount === 1 ? '' : 's'}`;
+        const canLocate = state.nodePaths.has(entry.path) || state.nodePaths.has(F.parentPathOf(entry.path));
+        return `
+          <div class="staging-item${isFile ? ' is-file' : ''}${entry.error ? ' has-error' : ''}" data-staged-path="${F.escapeHtml(entry.path)}"${color ? ` style="--item-color:${color}"` : ''}>
+            <span class="staging-item-icon">${F.iconSvg(isFile ? 'file' : 'folder')}</span>
+            <div class="staging-item-info">
+              <div class="staging-item-top">
+                <span class="staging-item-name" title="${F.escapeHtml(entry.name)}">${F.escapeHtml(entry.name)}</span>
+                <span class="staging-item-meta">${F.escapeHtml(meta)}</span>
+              </div>
+              <span class="staging-item-path" title="${F.escapeHtml(entry.path)}">${F.escapeHtml(entry.path)}</span>
+              ${entry.error ? `<span class="staging-item-error">${F.escapeHtml(entry.error)}</span>` : ''}
+            </div>
+            <span class="staging-item-size" title="${F.formatNumber(metrics.size)} bytes">${F.formatBytes(metrics.size)}</span>
+            <div class="staging-item-actions">
+              ${canLocate ? `<button type="button" class="staging-row-btn" data-staging-locate="${F.escapeHtml(entry.path)}" title="Locate in All Files">${F.iconSvg('locate-fixed')}</button>` : ''}
+              <button type="button" class="staging-row-btn remove-btn" data-staging-remove="${F.escapeHtml(entry.path)}" title="Remove from staging"${state.stagingDeleting ? ' disabled' : ''}>${F.iconSvg('x')}</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    const parts = [];
+    if (dirs) parts.push(`${dirs} folder${dirs === 1 ? '' : 's'}`);
+    if (files) parts.push(`${files} file${files === 1 ? '' : 's'}`);
+    $('#staging-summary-count').textContent = parts.length ? parts.join(' · ') : '0 items staged';
+    $('#staging-summary-size').textContent = `${F.formatBytes(totalSize, true)} to reclaim`;
+
+    const confirming = state.stagingConfirming && count > 0;
+    $('#staging-confirm-banner').classList.toggle('hidden', !confirming);
+    if (confirming) {
+      const hostNote = isRemote() ? ` on remote host <strong>${F.escapeHtml(state.connection.hostname || state.connection.host)}</strong>` : '';
+      $('#staging-confirm-text').innerHTML = `This permanently deletes <strong>${count} staged item${count === 1 ? '' : 's'}</strong> (${F.formatBytes(totalSize, true)})${hostNote} directly from disk without using the Recycle Bin or Trash, and <strong>cannot be undone</strong>.`;
+      $('#staging-confirm-btn-label').textContent = `Delete ${count} Item${count === 1 ? '' : 's'} Permanently`;
+    }
+
+    $('#staging-actions-default').classList.toggle('hidden', confirming);
+    $('#staging-actions-confirm').classList.toggle('hidden', !confirming);
+    $('#staging-delete-trigger-btn').disabled = count === 0 || state.scanning || state.stagingDeleting;
+    $('#staging-confirm-delete-btn').disabled = state.stagingDeleting;
+    $('#staging-confirm-back-btn').disabled = state.stagingDeleting;
+    $('#staging-close-btn').disabled = state.stagingDeleting;
+  }
+
+  function openStagingModal() {
+    closeAllPopovers();
+    state.stagingConfirming = false;
+    $('#staging-status-msg').textContent = '';
+    $('#staging-status-msg').className = 'connect-status-msg';
+    renderStagingModal();
+    $('#staging-modal').classList.remove('hidden');
+  }
+
+  function closeStagingModal() {
+    if (state.stagingDeleting) return;
+    state.stagingConfirming = false;
+    $('#staging-modal').classList.add('hidden');
+  }
+
+  async function executeStagedDelete() {
+    if (state.stagingDeleting || !state.staged.size) return;
+    if (state.scanning) {
+      showToast('Wait for the scan to finish or stop it before deleting staged items.', 2800);
+      return;
+    }
+
+    const entries = [...state.staged.values()];
+    const metaByPath = new Map(entries.map((entry) => {
+      const metrics = stagedItemMetrics(entry);
+      return [entry.path, { ...entry, ...metrics }];
+    }));
+    const paths = entries.map((entry) => entry.path);
+
+    state.stagingDeleting = true;
+    $('#staging-status-msg').textContent = `Deleting ${paths.length} staged item${paths.length === 1 ? '' : 's'}…`;
+    $('#staging-status-msg').className = 'connect-status-msg';
+    renderStagingModal();
+
+    try {
+      const result = await window.diskScope.deletePaths(paths);
+      const deleted = Array.isArray(result?.deleted) ? result.deleted : [];
+      const failed = Array.isArray(result?.failed) ? result.failed : [];
+
+      for (const entry of state.staged.values()) entry.error = null;
+      const freed = deleted.length ? applyDeletedPaths(deleted, metaByPath) : 0;
+
+      const partialRefreshIds = [];
+      for (const failure of failed) {
+        const entry = state.staged.get(failure.path);
+        if (entry) entry.error = failure.error;
+        const nodeId = state.nodePaths.get(failure.path);
+        if (nodeId !== undefined && nodeId !== state.rootId) partialRefreshIds.push(nodeId);
+      }
+
+      state.stagingDeleting = false;
+      state.stagingConfirming = false;
+      refreshStagingDependents();
+
+      if (failed.length === 0) {
+        $('#staging-modal').classList.add('hidden');
+        showToast(`Deleted ${deleted.length} staged item${deleted.length === 1 ? '' : 's'} · Freed ${F.formatBytes(freed)}`, 3600);
+      } else {
+        $('#staging-status-msg').textContent = `${deleted.length} deleted, ${failed.length} failed`;
+        $('#staging-status-msg').className = 'connect-status-msg error';
+        renderStagingModal();
+        showToast(deleted.length
+          ? `Deleted ${deleted.length} staged item${deleted.length === 1 ? '' : 's'} (${F.formatBytes(freed)}) · ${failed.length} failed`
+          : `Could not delete staged items: ${failed[0].error}`, 5200);
+      }
+
+      for (const id of partialRefreshIds) {
+        refreshSubtree(id, { silent: true });
+      }
+    } catch (error) {
+      state.stagingDeleting = false;
+      $('#staging-status-msg').textContent = F.stripIpcError(error);
+      $('#staging-status-msg').className = 'connect-status-msg error';
+      renderStagingModal();
+    }
+  }
+
   function clearScanData() {
     if (state.treebox) state.treebox.destroy();
     state.treebox = null;
@@ -1105,6 +1499,13 @@
     state.largestByExtension.clear();
     state.largestRequest += 1;
     state.largestLoading = null;
+    state.visibleRows = [];
+    state.visibleExtensionRows = [];
+    state.hoveredDirKey = null;
+    state.hoveredExtKey = null;
+    state.dirInteractUntil = 0;
+    state.extInteractUntil = 0;
+    views.invalidateLiveOrder('all');
     state.progress = { totalLogical: 0, totalPhysical: 0, totalFiles: 0, totalDirectories: 0, totalErrors: 0 };
     state.treeDirty = false;
     clearTimeout(state.treeBuildTimer);
@@ -1157,12 +1558,6 @@
       }
     }
     state.progress = batch.progress;
-    if (state.rootId !== null && state.expanded.size === 1) {
-      const root = state.nodes.get(state.rootId);
-      if (root && root.children.length < 40) {
-        for (const child of root.children) state.expanded.add(child);
-      }
-    }
     if (state.highlightExtension && !state.extensions.has(state.highlightExtension)) clearHighlight();
     treemap.scheduleBuild();
     scheduleUiUpdate();
@@ -1209,8 +1604,11 @@
     await window.diskScope.cancelScan(jobId);
     state.scanning = false;
     state.pendingExtension = null;
+    views.invalidateLiveOrder('all');
     views.updateViewLabels();
-    views.renderExtensions();
+    views.sortExtensions(true);
+    views.renderDirectoryRows({ anchorScroll: true });
+    views.renderExtensions({ anchorScroll: true });
     views.updateSelectionDetail();
     $('#stop-button').disabled = true;
     $('#refresh-button').disabled = false;
@@ -1245,26 +1643,28 @@
       state.largest = message.largest || [];
       state.lastScanDurationMs = performance.now() - state.scanStartedAt;
       setStatus('Ready', 'check-circle-2');
-      const root = state.nodes.get(state.rootId);
-      if (root && root.children.length < 16) {
-        for (const child of root.children) state.expanded.add(child);
-      }
     } else if (message.status === 'cancelled') {
       setStatus('Stopped', 'circle-stop', 'warn');
     } else if (message.status === 'error') {
       setStatus('Scan error', 'circle-alert', 'error');
       showToast(message.error || 'The scan could not be completed.', 6500);
     }
+    views.invalidateLiveOrder('all');
     treemap.scheduleBuild(true);
     scheduleUiUpdate(true);
     views.renderLargest();
     updateStatus();
+    updateStagingButton();
+    if (!$('#staging-modal').classList.contains('hidden')) renderStagingModal();
     if (queuedExtension) selectExtension(queuedExtension, false);
     notifyScreenshotWhenSettled();
   }
 
   async function applyBackendSession(initial, connection) {
     clearScanData();
+    state.staged.clear();
+    state.stagingConfirming = false;
+    updateStagingButton();
     state.mode = connection?.mode === 'remote' ? 'remote' : 'local';
     state.connection = connection || { mode: 'local' };
     state.directory = initial.directory || '';
@@ -1315,6 +1715,8 @@
     }
     state.settings.logical = next;
     persistSettings();
+    updateStagingButton();
+    if (!$('#staging-modal').classList.contains('hidden')) renderStagingModal();
     views.sortExtensions();
     treemap.scheduleBuild(true);
     scheduleUiUpdate(true);
@@ -1396,6 +1798,8 @@
         { label: 'Reveal selection in file manager', icon: 'folder-search', disabled: isRemote() || selectedItems.length !== 1, action: revealSelected },
         { label: 'Open selected item', icon: 'external-link', disabled: isRemote() || selectedItems.length !== 1, action: openSelected },
         { divider: true },
+        buildStageMenuItem(selectedItems),
+        { label: state.staged.size ? `Open deletion staging queue (${state.staged.size})…` : 'Open deletion staging queue…', icon: 'list-checks', shortcut: 'Ctrl+Shift+D', action: openStagingModal },
         { label: removable.length > 1 ? `Delete ${removable.length} items permanently…` : 'Delete selected permanently…', icon: 'trash-2', danger: true, shortcut: 'Del', disabled: state.scanning || !removable.length, action: () => promptDeleteItems(selectedItems) },
         { divider: true },
         { label: 'Clear extension filter', icon: 'eraser', disabled: !(state.highlightExtension || state.pendingExtension), action: clearHighlight }
@@ -1635,6 +2039,59 @@
     $('#delete-confirm-btn').addEventListener('click', confirmDelete);
     $('#delete-modal').addEventListener('click', (e) => { if (e.target === $('#delete-modal')) closeDeleteModal(); });
 
+    // Deletion staging queue modal
+    $('#staging-button').addEventListener('click', openStagingModal);
+    $('#staging-modal-close').addEventListener('click', closeStagingModal);
+    $('#staging-close-btn').addEventListener('click', closeStagingModal);
+    $('#staging-modal').addEventListener('click', (e) => { if (e.target === $('#staging-modal')) closeStagingModal(); });
+    $('#staging-filter-input').addEventListener('input', (e) => {
+      state.stagingQuery = e.target.value;
+      $('#staging-filter-clear').classList.toggle('hidden', !state.stagingQuery);
+      renderStagingModal();
+    });
+    $('#staging-filter-input').addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && state.stagingQuery) {
+        e.preventDefault();
+        state.stagingQuery = '';
+        e.target.value = '';
+        $('#staging-filter-clear').classList.add('hidden');
+        renderStagingModal();
+      }
+      e.stopPropagation();
+    });
+    $('#staging-filter-clear').addEventListener('click', () => {
+      state.stagingQuery = '';
+      $('#staging-filter-input').value = '';
+      $('#staging-filter-clear').classList.add('hidden');
+      renderStagingModal();
+      $('#staging-filter-input').focus();
+    });
+    $('#staging-sort-btn').addEventListener('click', () => {
+      state.stagingSort = state.stagingSort === 'size' ? 'name' : 'size';
+      renderStagingModal();
+    });
+    $('#staging-clear-btn').addEventListener('click', clearStaging);
+    $('#staging-list').addEventListener('click', (e) => {
+      const removeBtn = e.target.closest('[data-staging-remove]');
+      if (removeBtn) {
+        unstagePaths([removeBtn.dataset.stagingRemove], true);
+        return;
+      }
+      const locateBtn = e.target.closest('[data-staging-locate]');
+      if (locateBtn) locateStagedItem(locateBtn.dataset.stagingLocate);
+    });
+    $('#staging-delete-trigger-btn').addEventListener('click', () => {
+      if (!state.staged.size || state.scanning || state.stagingDeleting) return;
+      state.stagingConfirming = true;
+      renderStagingModal();
+      $('#staging-confirm-back-btn').focus();
+    });
+    $('#staging-confirm-back-btn').addEventListener('click', () => {
+      state.stagingConfirming = false;
+      renderStagingModal();
+    });
+    $('#staging-confirm-delete-btn').addEventListener('click', executeStagedDelete);
+
     // Inline quick filters
     $('#tree-filter-input').addEventListener('input', (e) => {
       state.treeQuery = e.target.value;
@@ -1696,6 +2153,7 @@
       const action = btn.dataset.detailAction;
       if (action === 'reveal') revealSelected();
       else if (action === 'copy') copySelectedPaths();
+      else if (action === 'stage') toggleStageSelection(getSelectedItems());
       else if (action === 'delete') promptDeleteItems(getSelectedItems());
       else if (action === 'largest') switchTab('largest');
     });
@@ -1761,6 +2219,7 @@
         menuItems.push(
           { label: `Copy ${selectedItems.length} paths`, icon: 'copy', shortcut: 'Ctrl+C', action: copySelectedPaths },
           { divider: true },
+          buildStageMenuItem(selectedItems),
           {
             label: `Delete ${removable.length} item${removable.length === 1 ? '' : 's'} permanently…`,
             icon: 'trash-2',
@@ -1776,6 +2235,7 @@
 
       if (entry.kind === 'file') {
         const file = entry.file;
+        const fileItem = itemFromDirEntry(entry);
         showContextMenu(e.clientX, e.clientY, [
           { heading: file.name },
           { label: 'Open file', icon: 'external-link', disabled: isRemote(), action: () => window.diskScope.open(file.path).then((err) => { if (err) showToast(err); }) },
@@ -1784,7 +2244,8 @@
           { divider: true },
           { label: 'Copy full path', icon: 'copy', shortcut: 'Ctrl+C', action: () => copyPath(file.path) },
           { divider: true },
-          { label: 'Delete file permanently…', icon: 'trash-2', danger: true, shortcut: 'Del', disabled: state.scanning, action: () => promptDeleteItems([itemFromDirEntry(entry)]) }
+          buildStageMenuItem([fileItem], 'file'),
+          { label: 'Delete file permanently…', icon: 'trash-2', danger: true, shortcut: 'Del', disabled: state.scanning, action: () => promptDeleteItems([fileItem]) }
         ]);
         return;
       }
@@ -1794,6 +2255,7 @@
       const expanded = state.expanded.has(id);
       const expandable = views.hasExpandableContent(node);
       const item = state.treeItems.get(id);
+      const dirItem = itemFromDirEntry(entry);
       const menuItems = [
         { heading: node.name },
         { label: 'Zoom into treemap', icon: 'zoom-in', disabled: !(item?.children?.length), action: () => selectDirectory(id) },
@@ -1813,24 +2275,75 @@
         { label: 'Open folder', icon: 'external-link', disabled: isRemote(), action: () => window.diskScope.open(node.path).then((err) => { if (err) showToast(err); }) },
         { label: 'Copy full path', icon: 'copy', shortcut: 'Ctrl+C', action: () => copyPath(node.path) },
         { divider: true },
-        { label: 'Delete folder permanently…', icon: 'trash-2', danger: true, shortcut: 'Del', disabled: state.scanning || node.id === state.rootId, action: () => promptDeleteItems([itemFromDirEntry(entry)]) }
+        buildStageMenuItem([dirItem], 'folder'),
+        { label: 'Delete folder permanently…', icon: 'trash-2', danger: true, shortcut: 'Del', disabled: state.scanning || node.id === state.rootId, action: () => promptDeleteItems([dirItem]) }
       );
       showContextMenu(e.clientX, e.clientY, menuItems);
     });
+    let dirSettleTimer = null;
+    const touchDirInteraction = (ms = 1000) => {
+      if (!state.scanning) return;
+      const now = performance.now();
+      state.dirInteractUntil = now + ms;
+      const waitMs = Math.max(ms + 60, Math.ceil(1240 - (now - state.lastDirSortAt)));
+      clearTimeout(dirSettleTimer);
+      dirSettleTimer = setTimeout(() => {
+        dirSettleTimer = null;
+        if (state.scanning) views.renderDirectoryRows({ anchorScroll: true });
+      }, waitMs);
+    };
+    $('#directory-rows').addEventListener('pointermove', (e) => {
+      const row = e.target.closest('.directory-row');
+      state.hoveredDirKey = row?.dataset.key || null;
+      touchDirInteraction(1000);
+    }, { passive: true });
+    $('#directory-scroll').addEventListener('pointerdown', () => touchDirInteraction(1200), { passive: true });
+    $('#directory-scroll').addEventListener('wheel', () => touchDirInteraction(1200), { passive: true });
+    $('#directory-scroll').addEventListener('pointerleave', () => { state.hoveredDirKey = null; });
     $('#directory-scroll').addEventListener('scroll', (e) => {
       $('#directory-header').scrollLeft = e.target.scrollLeft;
       views.renderDirectoryRows();
     }, { passive: true });
 
     // Extension table
+    let extSettleTimer = null;
+    const touchExtInteraction = (ms = 1000) => {
+      if (!state.scanning) return;
+      const now = performance.now();
+      state.extInteractUntil = now + ms;
+      const waitMs = Math.max(ms + 60, Math.ceil(1240 - (now - state.lastExtSortAt)));
+      clearTimeout(extSettleTimer);
+      extSettleTimer = setTimeout(() => {
+        extSettleTimer = null;
+        if (state.scanning) {
+          views.sortExtensions();
+          views.renderExtensions({ anchorScroll: true });
+        }
+      }, waitMs);
+    };
+    $('#extension-rows').addEventListener('pointermove', (e) => {
+      const row = e.target.closest('[data-extension]');
+      state.hoveredExtKey = row?.dataset.extension || null;
+      touchExtInteraction(1000);
+    }, { passive: true });
+    $('#extension-scroll').addEventListener('pointerdown', () => touchExtInteraction(1200), { passive: true });
+    $('#extension-scroll').addEventListener('wheel', () => touchExtInteraction(1200), { passive: true });
+    $('#extension-scroll').addEventListener('pointerleave', () => { state.hoveredExtKey = null; });
+    let skipNextExtClick = false;
     $('#extension-rows').addEventListener('pointerdown', (e) => {
       if (e.button !== 0 || e.pointerType === 'touch') return;
       const row = e.target.closest('[data-extension]');
       if (!row) return;
       e.preventDefault();
+      skipNextExtClick = true;
+      setTimeout(() => { skipNextExtClick = false; }, 400);
       selectExtension(row.dataset.extension);
     });
     $('#extension-rows').addEventListener('click', (e) => {
+      if (skipNextExtClick) {
+        skipNextExtClick = false;
+        return;
+      }
       const row = e.target.closest('[data-extension]');
       if (row) selectExtension(row.dataset.extension);
     });
@@ -1883,6 +2396,7 @@
           { heading: `${selectedItems.length} files selected (${F.formatBytes(totalSize)})` },
           { label: `Copy ${selectedItems.length} paths`, icon: 'copy', shortcut: 'Ctrl+C', action: copySelectedPaths },
           { divider: true },
+          buildStageMenuItem(selectedItems),
           { label: `Delete ${selectedItems.length} files permanently…`, icon: 'trash-2', danger: true, shortcut: 'Del', disabled: state.scanning, action: () => promptDeleteItems(selectedItems) }
         ]);
         return;
@@ -1899,6 +2413,7 @@
         { divider: true },
         { label: 'Copy full path', icon: 'copy', shortcut: 'Ctrl+C', action: () => copyPath(filePath) },
         { divider: true },
+        buildStageMenuItem(selectedItems, 'file'),
         { label: 'Delete file permanently…', icon: 'trash-2', danger: true, shortcut: 'Del', disabled: state.scanning, action: () => promptDeleteItems(selectedItems) }
       ]);
     });
@@ -1913,6 +2428,7 @@
       const key = btn.dataset.sort;
       if (state.sortKey === key) state.sortAscending = !state.sortAscending;
       else { state.sortKey = key; state.sortAscending = key === 'name'; }
+      views.invalidateLiveOrder('directory');
       views.renderDirectoryRows();
     });
     $('#largest-header').addEventListener('click', (e) => {
@@ -1929,7 +2445,8 @@
       const key = btn.dataset.extSort;
       if (state.extSortKey === key) state.extSortAscending = !state.extSortAscending;
       else { state.extSortKey = key; state.extSortAscending = key === 'extension'; }
-      views.sortExtensions();
+      views.invalidateLiveOrder('extension');
+      views.sortExtensions(true);
       views.renderExtensions();
     });
     document.querySelectorAll('[data-table-header]').forEach((header) => {
@@ -1954,12 +2471,23 @@
     // Global keyboard shortcuts
     document.addEventListener('keydown', (e) => {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'c') { e.preventDefault(); remote.openConnectModal(); return; }
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'd') { e.preventDefault(); openStagingModal(); return; }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') { e.preventDefault(); chooseDirectory(); return; }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') { e.preventDefault(); $('#tree-filter-input').focus(); $('#tree-filter-input').select(); return; }
       if (e.key === 'F5') { e.preventDefault(); startScan(); return; }
       if (e.ctrlKey && e.key === '.') { e.preventDefault(); cancelScan(); return; }
       if (e.altKey && e.key === 'ArrowUp') { e.preventDefault(); parentDirectory(); return; }
       if (e.key === 'Escape') {
+        if (!$('#staging-modal').classList.contains('hidden')) {
+          if (state.stagingConfirming && !state.stagingDeleting) {
+            state.stagingConfirming = false;
+            renderStagingModal();
+          } else {
+            closeStagingModal();
+          }
+          e.preventDefault();
+          return;
+        }
         if (!$('#delete-modal').classList.contains('hidden')) { closeDeleteModal(); e.preventDefault(); return; }
         if (!$('#connect-modal').classList.contains('hidden')) { remote.closeConnectModal(); e.preventDefault(); return; }
         if (!$('#remote-browse-modal').classList.contains('hidden')) { remote.closeBrowseModal(); e.preventDefault(); return; }
@@ -1970,7 +2498,8 @@
           || !$('#roots-popover').classList.contains('hidden');
         if (anyPopoverOpen) { closeAllPopovers(); e.preventDefault(); return; }
       }
-      const anyModalOpen = !$('#delete-modal').classList.contains('hidden')
+      const anyModalOpen = !$('#staging-modal').classList.contains('hidden')
+        || !$('#delete-modal').classList.contains('hidden')
         || !$('#connect-modal').classList.contains('hidden')
         || !$('#remote-browse-modal').classList.contains('hidden')
         || !$('#shortcuts-modal').classList.contains('hidden');
@@ -2017,6 +2546,7 @@
       const idx = state.visibleRows.findIndex((row) => row.key === state.selectedKey);
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
+        touchDirInteraction(1200);
         const nextIdx = idx < 0 ? 0 : idx + (e.key === 'ArrowDown' ? 1 : -1);
         const next = state.visibleRows[nextIdx];
         if (next) selectDirectoryRowEntry(next, { shiftKey: e.shiftKey, zoom: false });

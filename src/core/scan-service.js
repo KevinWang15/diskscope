@@ -14,6 +14,7 @@ const {
   parentOf
 } = require('./filesystem');
 const { createScanSession } = require('./scanner-engine');
+const { ParallelScanPool, createParallelScanSession } = require('./parallel-scanner');
 
 /**
  * Runs scans inside a dedicated Node worker thread (ideal for Electron desktop
@@ -134,12 +135,15 @@ class DirectScanRunner {
       onCancelled: () => { if (!closed) onCancelled(); },
       onFatal: (message) => { if (!closed) onError(message.error); }
     });
-    session.start();
+    const startTimer = setImmediate(() => {
+      if (!closed) session.start();
+    });
 
     return {
       cancel() {
         if (closed) return;
         closed = true;
+        clearImmediate(startTimer);
         session.cancel();
       },
       getLargest(extension) {
@@ -157,6 +161,103 @@ class DirectScanRunner {
 }
 
 /**
+ * Runs scans across a lazily-ramped pool of OS worker threads using adaptive
+ * local-DFS work-stealing. Shared identically by desktop standalone mode and
+ * remote agents (including Node SEA single-executable binaries), with automatic
+ * fallback to DirectScanRunner for custom filesystems or restricted runtimes.
+ */
+class ParallelScanRunner {
+  constructor(filesystem, options = {}) {
+    this.filesystem = filesystem || new NodeFileSystem();
+    this.pool = new ParallelScanPool(options);
+    this.fallback = new DirectScanRunner(this.filesystem);
+    this.workersSupported = this.filesystem instanceof NodeFileSystem;
+  }
+
+  canUsePool() {
+    return this.workersSupported && !this.pool.disposed && !this.pool.isBusy();
+  }
+
+  start({ jobId, directory, options = {}, onBatch, onComplete, onCancelled, onError }) {
+    if (!this.canUsePool()) {
+      return this.fallback.start({ jobId, directory, options, onBatch, onComplete, onCancelled, onError });
+    }
+    let closed = false;
+    let fallbackHandle = null;
+    let sawFirstBatch = false;
+    const session = createParallelScanSession({
+      pool: this.pool,
+      jobId,
+      rootPath: directory,
+      largestLimit: options.largestLimit || 100,
+      localBudget: options.localBudget,
+      onBatch: (message) => {
+        sawFirstBatch = true;
+        if (!closed) onBatch(message);
+      },
+      onComplete: (message) => { if (!closed) onComplete(message.largest); },
+      onCancelled: () => { if (!closed) onCancelled(); },
+      onFatal: (message) => {
+        if (closed) return;
+        if (!sawFirstBatch) {
+          this.workersSupported = false;
+          this.pool.dispose();
+          fallbackHandle = this.fallback.start({ jobId, directory, options, onBatch, onComplete, onCancelled, onError });
+          return;
+        }
+        onError(message.error);
+      }
+    });
+    const startTimer = setImmediate(() => {
+      if (!closed) session.start();
+    });
+
+    return {
+      cancel(terminate) {
+        if (closed) return;
+        closed = true;
+        clearImmediate(startTimer);
+        if (fallbackHandle) fallbackHandle.cancel(terminate);
+        else session.cancel();
+      },
+      getLargest(extension) {
+        if (closed) return Promise.resolve([]);
+        if (fallbackHandle) return fallbackHandle.getLargest(extension);
+        if (!session.isComplete()) return Promise.resolve([]);
+        return Promise.resolve(session.getLargest(extension));
+      },
+      prunePaths(paths) {
+        if (closed || !paths.length) return;
+        if (fallbackHandle) fallbackHandle.prunePaths(paths);
+        else session.prunePaths(paths);
+      },
+      replaceSubtreeLargest(rootPath, largest, largestByExtension) {
+        if (closed || !rootPath) return;
+        if (fallbackHandle) fallbackHandle.replaceSubtreeLargest(rootPath, largest, largestByExtension);
+        else session.replaceSubtreeLargest(rootPath, largest, largestByExtension);
+      }
+    };
+  }
+
+  createSubtreeSession(config) {
+    if (this.canUsePool()) {
+      return createParallelScanSession({
+        pool: this.pool,
+        ...config
+      });
+    }
+    return createScanSession({
+      filesystem: this.filesystem,
+      ...config
+    });
+  }
+
+  dispose() {
+    this.pool.dispose();
+  }
+}
+
+/**
  * Unified ScanService shared identically by Local standalone mode and Remote agent mode.
  * Emits 'scan:batch' and 'scan:state' events.
  */
@@ -164,7 +265,11 @@ class ScanService extends EventEmitter {
   constructor(options = {}) {
     super();
     this.filesystem = options.filesystem || new NodeFileSystem();
-    this.runner = options.runner || new DirectScanRunner(this.filesystem);
+    this.runner = options.runner || (
+      this.filesystem instanceof NodeFileSystem
+        ? new ParallelScanRunner(this.filesystem)
+        : new DirectScanRunner(this.filesystem)
+    );
     this.defaultDirectory = options.defaultDirectory || null;
     this.rootJail = options.rootJail ? path.resolve(options.rootJail) : null;
     this.version = options.version || '1.0.0';
@@ -312,7 +417,7 @@ class ScanService extends EventEmitter {
     const nodesById = new Map();
     let sessionLargest = [];
     let fatalError = null;
-    const session = createScanSession({
+    const sessionConfig = {
       jobId: 0,
       rootPath: directory,
       filesystem: this.filesystem,
@@ -352,9 +457,31 @@ class ScanService extends EventEmitter {
       onFatal: (message) => {
         fatalError = new Error(message.error || 'Subtree scan failed.');
       }
-    });
+    };
+    const session = typeof this.runner.createSubtreeSession === 'function'
+      ? this.runner.createSubtreeSession(sessionConfig)
+      : createScanSession(sessionConfig);
 
-    const ok = await session.start();
+    let ok = await session.start();
+    if (fatalError && nodesById.size === 0 && this.runner instanceof ParallelScanRunner) {
+      this.runner.workersSupported = false;
+      this.runner.pool.dispose();
+      fatalError = null;
+      const fallbackSession = createScanSession(sessionConfig);
+      ok = await fallbackSession.start();
+      if (fatalError) throw fatalError;
+      if (!ok) throw new Error('Subtree scan did not complete.');
+      const fallbackLargestByExtension = fallbackSession.getAllLargestByExtension();
+      for (const scan of this.scans.values()) {
+        scan.handle.replaceSubtreeLargest?.(directory, sessionLargest, fallbackLargestByExtension);
+      }
+      return {
+        directory,
+        missing: false,
+        nodes: [...nodesById.values()],
+        largest: sessionLargest
+      };
+    }
     if (fatalError) throw fatalError;
     if (!ok) throw new Error('Subtree scan did not complete.');
 
@@ -414,12 +541,14 @@ class ScanService extends EventEmitter {
 
   dispose() {
     this.stopAllScans(true);
+    this.runner.dispose?.();
     this.removeAllListeners();
   }
 }
 
 module.exports = {
   ScanService,
+  ParallelScanRunner,
   WorkerScanRunner,
   DirectScanRunner
 };

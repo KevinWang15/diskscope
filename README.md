@@ -17,7 +17,7 @@ DiskScope is a fast, cross-platform Electron desktop disk space analyzer for Win
 
 - **Open** (`Ctrl+O`) or use the quick-locations dropdown inside the path bar to scan a folder; **F5** rescans, **Ctrl+.** stops, **Ctrl+F** filters folders/files or largest files, and **?** opens the full shortcuts guide.
 - **All Files** shows both folders and direct files (with directories always sorted before files). Right-click any table header to toggle columns including **Modified**, **Created**, **Folders**, and **Files**.
-- **Multi-select & cleanup:** Use `Ctrl/Cmd+Click`, `Shift+Click`, `Shift+↑/↓`, or `Ctrl/Cmd+A` to select multiple folders or files, then press **Del** or right-click → **Delete permanently…** to remove items directly from disk after a single confirmation — updating all views economically without a full rescan. Right-click any folder and choose **Refresh folder** to rescan just that subtree.
+- **Multi-select, staging & cleanup:** Use `Ctrl/Cmd+Click`, `Shift+Click`, `Shift+↑/↓`, or `Ctrl/Cmd+A` to select multiple folders or files. Choose **Stage for deletion** to collect items across folders, largest files, or treemap tiles into the **Deletion Staging Queue** (`Ctrl+Shift+D`) to review, locate, unstage, or delete all staged items in one batch — or press **Del** / **Delete permanently…** directly. All deletions confirm once and update views economically without a full rescan. Right-click any folder and choose **Refresh folder** to rescan just that subtree.
 - Drag panel dividers to resize panes (double-click to reset).
 - Click treemap directory tiles to zoom in, drag to frame an area, scroll or press **Esc** to zoom out, **Ctrl/Cmd-click** or **Shift+Enter** to open, and right-click rows or tiles for contextual actions.
 - Select any extension (in the list or stacked composition bar) to filter the directory tree, largest-files view, and treemap to matching files.
@@ -35,8 +35,9 @@ Click **Connect** (`Ctrl+Shift+C`) to inspect a remote machine without copying a
 Standalone local mode and remote client-server mode share one unified core:
 
 - `src/core/filesystem.js` — `NodeFileSystem` adapter, path/jail validation, direct file & subdirectory listing, deletion, and extension/allocated-size helpers
-- `src/core/scanner-engine.js` — pure async bounded-concurrency scanner (deduplicates hard links & directory aliases by `(dev, ino)`, skips symlinks and cross-device mounts, streams batched directory summaries and top-100 rankings overall and per extension)
-- `src/core/scan-service.js` — unified `ScanService` contract run via `WorkerScanRunner` (`src/core/scanner-worker.js`) on desktop and `DirectScanRunner` in the single-file remote agent
+- `src/core/parallel-scanner.js` — adaptive local-DFS work-stealing multi-worker scanner pool (dedicated OS threads with lazy ramp-up, idle reaping, exact hard-link & directory-alias deduplication, cross-device isolation, and exact global/per-extension top-100 file rankings)
+- `src/core/scanner-engine.js` — pure async bounded-concurrency scanner fallback (supports custom filesystem adapters and restricted runtimes with identical streaming protocol)
+- `src/core/scan-service.js` — unified `ScanService` contract powered by `ParallelScanRunner` identically across desktop standalone mode and the single-executable remote agent (with `DirectScanRunner` fallback)
 - `src/remote/` — zero-dependency X.509 v3 cert generator (`x509.js`), bundle/pin codecs (`bundle.js`), NDJSON framing (`protocol.js`), pinned TLS 1.3 mTLS transport (`mtls.js`), `RemoteAgentServer` (`server.js`), and `RemoteScanClient` (`client.js`)
 - `src/desktop/session-manager.js` & `main.js` — switches seamlessly between local `ScanService` and `RemoteScanClient` behind one Electron IPC interface while keeping the renderer strictly sandboxed (`connect-src 'none'`)
 - `src/agent/` — headless CLI/TUI (`cli.js`) and Node SEA executable builder (`build-sea.js`)

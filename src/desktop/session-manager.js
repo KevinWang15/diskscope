@@ -2,8 +2,7 @@
 
 const { EventEmitter } = require('node:events');
 const os = require('node:os');
-const path = require('node:path');
-const { ScanService, WorkerScanRunner } = require('../core/scan-service');
+const { ScanService } = require('../core/scan-service');
 const { NodeFileSystem } = require('../core/filesystem');
 const { generateEphemeralIdentity } = require('../remote/x509');
 const { encodeClientPin, decodeConnectionBundle } = require('../remote/bundle');
@@ -21,7 +20,6 @@ class SessionManager extends EventEmitter {
     this.filesystem = new NodeFileSystem();
     this.localBackend = new ScanService({
       filesystem: this.filesystem,
-      runner: new WorkerScanRunner(path.join(__dirname, '..', 'core', 'scanner-worker.js')),
       defaultDirectory,
       version,
       getMemoryUsage
@@ -118,6 +116,14 @@ class SessionManager extends EventEmitter {
   inspectBundle(bundleString) {
     try {
       const bundle = decodeConnectionBundle(bundleString);
+      const activeClientPin = this.pendingIdentity
+        ? encodeClientPin(this.pendingIdentity.fingerprintBytes)
+        : null;
+      const clientKeyMismatch = Boolean(
+        bundle.expectedClientPin &&
+        activeClientPin &&
+        bundle.expectedClientPin !== activeClientPin
+      );
       return {
         ok: true,
         preview: {
@@ -126,7 +132,10 @@ class SessionManager extends EventEmitter {
           hostname: bundle.hostname,
           platform: bundle.platform,
           fingerprintHex: bundle.fingerprintHex,
-          rootJail: bundle.rootJail
+          rootJail: bundle.rootJail,
+          expectedClientPin: bundle.expectedClientPin,
+          activeClientPin,
+          clientKeyMismatch
         }
       };
     } catch (error) {

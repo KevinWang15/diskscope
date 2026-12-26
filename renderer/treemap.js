@@ -90,11 +90,14 @@
 
     function buildDirectoryItem(node, level) {
       const metric = ctx.metric();
+      const maxDepth = state.scanning ? 3 : 6;
+      const maxChildren = state.scanning ? 60 : Infinity;
       const children = [];
-      if (level < 6) {
+      if (level < maxDepth) {
         const descendants = ctx.visibleChildren(node).sort((a, b) => ctx.nodeSize(b) - ctx.nodeSize(a));
-        for (const child of descendants) {
-          const item = buildDirectoryItem(child, level + 1);
+        const limit = Math.min(descendants.length, maxChildren);
+        for (let i = 0; i < limit; i += 1) {
+          const item = buildDirectoryItem(descendants[i], level + 1);
           if (item) children.push(item);
         }
         for (const group of node.extensions || []) {
@@ -295,9 +298,32 @@
       }
     }
 
+    function replayPointerHover() {
+      if (!state.pointerInTreemap || state.pointerDragging || state.screenshotMode) {
+        hideTooltip();
+        return;
+      }
+      const canvas = $('#treemap canvas');
+      if (!canvas) {
+        hideTooltip();
+        return;
+      }
+      canvas.dispatchEvent(new PointerEvent('pointermove', {
+        clientX: state.pointerClientPos.x,
+        clientY: state.pointerClientPos.y,
+        pointerType: 'mouse',
+        bubbles: false
+      }));
+      if (!state.hoverItem) hideTooltip();
+    }
+
     function buildTree() {
       state.treeBuildTimer = null;
       if (!state.treeDirty || state.rootId === null) return;
+      if (state.scanning && (state.pointerDragging || !$('#context-menu').classList.contains('hidden'))) {
+        state.treeBuildTimer = setTimeout(buildTree, 450);
+        return;
+      }
       state.treeDirty = false;
       const root = state.nodes.get(state.rootId);
       if (!root) return;
@@ -311,9 +337,12 @@
         state.treebox.destroy();
         state.treebox = null;
       }
-      hideTooltip();
       $('#empty-state').classList.toggle('hidden', data.length > 0);
-      if (!data.length || $('#treemap').clientWidth < 10 || $('#treemap').clientHeight < 10) return;
+      if (!data.length || $('#treemap').clientWidth < 10 || $('#treemap').clientHeight < 10) {
+        state.hoverItem = null;
+        hideTooltip();
+        return;
+      }
       state.hoverItem = null;
       state.canZoomOut = false;
       try {
@@ -328,9 +357,11 @@
         if (zoomItem && zoomItem.children && oldZoom !== state.rootId) {
           state.treebox.zoomTo(zoomItem, { animate: false }).catch(() => {});
         }
+        replayPointerHover();
         ctx.updateToolbarControls();
       } catch (error) {
         console.error(error);
+        hideTooltip();
         ctx.showToast(`The treemap could not be drawn: ${error.message}`);
       }
     }
@@ -353,6 +384,7 @@
         const rect = treemapEl.getBoundingClientRect();
         state.pointerInTreemap = true;
         state.pointerPos = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+        state.pointerClientPos = { x: event.clientX, y: event.clientY };
         if (state.hoverItem && !state.pointerDragging) {
           if ($('#treemap-tooltip').classList.contains('hidden')) renderTooltip(state.hoverItem);
           else positionTooltip();
@@ -398,6 +430,12 @@
             { label: 'Copy folder path', icon: 'copy', action: () => ctx.copyPath(node.path) }
           ]);
         } else {
+          const stStatus = ctx.getStagingStatus(node.path);
+          const stageMenuItem = stStatus === 'direct'
+            ? { label: 'Remove folder from staging', icon: 'x', action: () => ctx.unstagePaths([node.path]) }
+            : stStatus === 'covered'
+              ? { label: 'Covered by staged parent folder', icon: 'archive-x', disabled: true }
+              : { label: 'Stage folder for deletion', icon: 'archive-x', disabled: node.id === state.rootId, action: () => ctx.stageItems([{ kind: 'dir', id: node.id, name: node.name, path: node.path, size: ctx.nodeSize(node), fullSize: node[ctx.metric()] || 0, logical: node.logical, physical: node.physical, fileCount: node.fileCount || 0 }]) };
           ctx.showContextMenu(event.clientX, event.clientY, [
             { heading: node.name },
             { label: 'Zoom in', icon: 'zoom-in', disabled: !(item.children && item.children.length), action: () => ctx.selectDirectory(node.id) },
@@ -409,6 +447,7 @@
             { label: 'Open folder', icon: 'external-link', disabled: remote, action: () => window.diskScope.open(node.path).then((e) => { if (e) ctx.showToast(e); }) },
             { label: 'Copy full path', icon: 'copy', action: () => ctx.copyPath(node.path) },
             { divider: true },
+            stageMenuItem,
             { label: 'Delete folder permanently…', icon: 'trash-2', danger: true, disabled: node.id === state.rootId || state.scanning, action: () => ctx.promptDeleteItems([{ kind: 'dir', id: node.id, name: node.name, path: node.path, size: ctx.nodeSize(node), fullSize: node[ctx.metric()] || 0, logical: node.logical, physical: node.physical }]) }
           ]);
         }

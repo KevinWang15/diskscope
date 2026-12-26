@@ -18,10 +18,19 @@ function isPathInsideOrEqual(filePath, target) {
 function makeLimiter(maximum, isCancelled) {
   let active = 0;
   const waiting = [];
+  let head = 0;
   const release = () => {
     active -= 1;
-    const next = waiting.shift();
-    if (next) next();
+    if (head < waiting.length) {
+      const next = waiting[head];
+      waiting[head] = undefined;
+      head += 1;
+      if (head > 1024 && head * 2 >= waiting.length) {
+        waiting.splice(0, head);
+        head = 0;
+      }
+      next();
+    }
   };
   return async function limited(operation) {
     if (active >= maximum) await new Promise((resolve) => waiting.push(resolve));
@@ -39,9 +48,12 @@ function createScanSession(options) {
   const filesystem = options.filesystem || new NodeFileSystem();
   const jobId = options.jobId;
   const rootPath = options.rootPath;
-  const directoryLimit = Math.max(1, Math.min(32, options.directoryConcurrency || 16));
-  const statLimit = Math.max(4, Math.min(128, options.statConcurrency || 64));
+  const directoryLimit = Math.max(1, Math.min(64, options.directoryConcurrency || 32));
+  const statLimit = Math.max(4, Math.min(256, options.statConcurrency || 128));
   const largestLimit = Math.max(1, Math.min(500, options.largestLimit || 100));
+  const statFn = typeof filesystem.lstat === 'function'
+    ? (target) => filesystem.lstat(target)
+    : (target) => filesystem.stat(target);
   const onBatch = options.onBatch || (() => {});
   const onComplete = options.onComplete || (() => {});
   const onCancelled = options.onCancelled || (() => {});
@@ -88,7 +100,7 @@ function createScanSession(options) {
   function queue(record) {
     if (cancelled) return;
     records.push(record);
-    if (records.length >= 80) flush();
+    if (records.length >= 400) flush();
     else if (!flushTimer) flushTimer = setTimeout(flush, 60);
   }
 
@@ -107,7 +119,7 @@ function createScanSession(options) {
   }
 
   function insertBySize(files, file) {
-    if (files.length && file.logical < files[files.length - 1].logical && files.length >= largestLimit) return;
+    if (files.length >= largestLimit && file.logical <= files[files.length - 1].logical) return;
     let low = 0;
     let high = files.length;
     while (low < high) {
@@ -119,14 +131,20 @@ function createScanSession(options) {
     if (files.length > largestLimit) files.pop();
   }
 
-  function rememberFile(file) {
-    insertBySize(largest, file);
-    let files = largestByExtension.get(file.extension);
-    if (!files) {
-      files = [];
-      largestByExtension.set(file.extension, files);
+  function rememberFile(target, name, logical, physical, modified, created, ext) {
+    const needsGlobal = largest.length < largestLimit || logical > largest[largest.length - 1].logical;
+    let files = largestByExtension.get(ext);
+    const needsExt = !files || files.length < largestLimit || logical > files[files.length - 1].logical;
+    if (!needsGlobal && !needsExt) return;
+    const file = { path: target, name, logical, physical, modified, created, extension: ext };
+    if (needsGlobal) insertBySize(largest, file);
+    if (needsExt) {
+      if (!files) {
+        files = [];
+        largestByExtension.set(ext, files);
+      }
+      insertBySize(files, file);
     }
-    insertBySize(files, file);
   }
 
   function addExtension(groups, extension, logical, physical) {
@@ -151,14 +169,16 @@ function createScanSession(options) {
 
   async function inspectFile(parent, entry) {
     const target = joinPath(parent, entry.name);
-    const stat = await limitStat(() => filesystem.stat(target));
+    const stat = await limitStat(() => statFn(target));
     if (!stat || cancelled || !stat.isFile()) {
       if (stat && stat.isDirectory()) return { directory: entry };
       return null;
     }
-    const identity = `${stat.dev}:${stat.ino}`;
-    if (stat.ino !== '0' && seenFiles.has(identity)) return null;
-    if (stat.ino !== '0') seenFiles.add(identity);
+    if ((stat.nlink === undefined || stat.nlink > 1) && stat.ino !== '0') {
+      const identity = `${stat.dev}:${stat.ino}`;
+      if (seenFiles.has(identity)) return null;
+      seenFiles.add(identity);
+    }
     const logical = Number.isFinite(stat.size) ? stat.size : 0;
     const physical = allocatedSize(stat, logical);
     totalLogical += logical;
@@ -167,7 +187,7 @@ function createScanSession(options) {
     const modified = Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : 0;
     const created = Number.isFinite(stat.birthtimeMs) && stat.birthtimeMs > 0 ? stat.birthtimeMs : 0;
     const extension = extensionOf(entry.name);
-    rememberFile({ path: target, name: entry.name, logical, physical, modified, created, extension: extension || EMPTY_EXTENSION });
+    rememberFile(target, entry.name, logical, physical, modified, created, extension || EMPTY_EXTENSION);
     return { logical, physical, modified, created, extension };
   }
 
@@ -198,7 +218,7 @@ function createScanSession(options) {
     let entries;
 
     try {
-      const stat = await limitStat(() => filesystem.stat(node.path));
+      const stat = await limitStat(() => statFn(node.path));
       if (Number.isFinite(stat.mtimeMs)) lastModified = stat.mtimeMs;
       if (Number.isFinite(stat.birthtimeMs) && stat.birthtimeMs > 0) created = stat.birthtimeMs;
       if (rootDevice === null) rootDevice = stat.dev;
@@ -230,16 +250,20 @@ function createScanSession(options) {
       }
     }
 
+    // Pipeline known subdirectories immediately in parallel with inspecting files!
+    const knownChildren = childEntries.map((entry) => addDirectory(node.id, joinPath(node.path, entry.name), entry.name, node.depth + 1));
+    const knownChildPromise = Promise.all(knownChildren.map((child) => scanDirectory(child)));
     const inspected = await Promise.all(candidates.map((entry) => inspectFile(node.path, entry).catch(() => {
       totalErrors += 1;
       errors += 1;
       return null;
     })));
+    const lateChildren = [];
     for (let index = 0; index < inspected.length; index += 1) {
       const file = inspected[index];
       if (!file) continue;
       if (file.directory) {
-        childEntries.push(file.directory);
+        lateChildren.push(addDirectory(node.id, joinPath(node.path, file.directory.name), file.directory.name, node.depth + 1));
         continue;
       }
       ownLogical += file.logical;
@@ -249,17 +273,19 @@ function createScanSession(options) {
       addExtension(ownGroups, file.extension, file.logical, file.physical);
     }
 
-    childEntries.sort((left, right) => left.name.localeCompare(right.name));
-    const children = childEntries.map((entry) => addDirectory(node.id, joinPath(node.path, entry.name), entry.name, node.depth + 1));
-    const summaries = await Promise.all(children.map((child) => scanDirectory(child)));
+    const [knownSummaries, lateSummaries] = await Promise.all([
+      knownChildPromise,
+      lateChildren.length ? Promise.all(lateChildren.map((child) => scanDirectory(child))) : Promise.resolve([])
+    ]);
     if (cancelled) return null;
 
     let logical = ownLogical;
     let physical = ownPhysical;
     let fileCount = ownFiles;
-    let directoryCount = children.length;
+    let directoryCount = knownChildren.length + lateChildren.length;
     let dominant = dominantFrom(ownGroups, 'logical');
     let dominantPhysical = dominant.physical;
+    const summaries = lateSummaries.length ? [...knownSummaries, ...lateSummaries] : knownSummaries;
     for (const summary of summaries) {
       if (!summary) continue;
       logical += summary.logical;

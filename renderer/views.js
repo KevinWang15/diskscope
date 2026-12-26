@@ -237,9 +237,127 @@
       return { includedDirs, matchedFilePaths };
     }
 
+    function isInteractionFrozen(untilTs) {
+      if (!state.scanning) return false;
+      if (!$('#context-menu').classList.contains('hidden')) return true;
+      return performance.now() < untilTs;
+    }
+
+    function invalidateLiveOrder(scope = 'all') {
+      if (scope === 'all' || scope === 'directory') {
+        state.liveDirOrder.clear();
+        state.lastDirSortAt = 0;
+      }
+      if (scope === 'all' || scope === 'extension') {
+        state.liveExtOrder = [];
+        state.lastExtSortAt = 0;
+      }
+    }
+
+    function captureScrollAnchor(scrollEl, prevRows, getKey, hoveredKey, selectedKey) {
+      if (!scrollEl || !prevRows.length || scrollEl.scrollTop <= 0) return null;
+      const firstIdx = Math.max(0, Math.floor(scrollEl.scrollTop / F.ROW_HEIGHT));
+      const lastIdx = Math.min(prevRows.length, Math.ceil((scrollEl.scrollTop + scrollEl.clientHeight) / F.ROW_HEIGHT));
+      const visible = [];
+      let hoveredEntry = null;
+      let selectedEntry = null;
+      for (let i = firstIdx; i < lastIdx; i += 1) {
+        const key = getKey(prevRows[i]);
+        const rec = { key, oldIdx: i, offsetPx: i * F.ROW_HEIGHT - scrollEl.scrollTop };
+        visible.push(rec);
+        if (hoveredKey && key === hoveredKey) hoveredEntry = rec;
+        if (selectedKey && key === selectedKey) selectedEntry = rec;
+      }
+      if (!visible.length) return null;
+      return { visible, hoveredEntry, selectedEntry, visibleCount: Math.max(4, lastIdx - firstIdx) };
+    }
+
+    function applyScrollAnchor(scrollEl, anchor, newRows, getKey) {
+      if (!anchor || !newRows.length) return;
+      const tracked = new Set(anchor.visible.map((r) => r.key));
+      const newIdxByKey = new Map();
+      for (let i = 0; i < newRows.length; i += 1) {
+        const key = getKey(newRows[i]);
+        if (tracked.has(key)) {
+          newIdxByKey.set(key, i);
+          if (newIdxByKey.size === tracked.size) break;
+        }
+      }
+      const deltas = [];
+      for (const rec of anchor.visible) {
+        const newIdx = newIdxByKey.get(rec.key);
+        if (newIdx !== undefined) deltas.push(newIdx - rec.oldIdx);
+      }
+      if (!deltas.length) return;
+      deltas.sort((a, b) => a - b);
+      const medianDelta = deltas[deltas.length >> 1];
+
+      let targetScrollTop = null;
+      const tryAnchor = (entry) => {
+        if (!entry) return false;
+        const newIdx = newIdxByKey.get(entry.key);
+        if (newIdx === undefined) return false;
+        const delta = newIdx - entry.oldIdx;
+        if (Math.abs(delta - medianDelta) > anchor.visibleCount) return false;
+        targetScrollTop = newIdx * F.ROW_HEIGHT - entry.offsetPx;
+        return true;
+      };
+      if (!tryAnchor(anchor.hoveredEntry) && !tryAnchor(anchor.selectedEntry)) {
+        if (medianDelta === 0) return;
+        targetScrollTop = scrollEl.scrollTop + medianDelta * F.ROW_HEIGHT;
+      }
+      if (targetScrollTop === null) return;
+      const maxScroll = Math.max(0, newRows.length * F.ROW_HEIGHT - scrollEl.clientHeight);
+      const clamped = Math.max(0, Math.min(maxScroll, Math.round(targetScrollTop)));
+      if (Math.abs(clamped - scrollEl.scrollTop) >= 1) {
+        scrollEl.scrollTop = clamped;
+      }
+    }
+
+    function orderedChildrenFor(node, allowLiveResort) {
+      const visible = ctx.visibleChildren(node);
+      if (!state.scanning) return visible.sort(compareNodes);
+      if (allowLiveResort) {
+        visible.sort(compareNodes);
+        state.liveDirOrder.set(node.id, visible.map((c) => c.id));
+        return visible;
+      }
+      const cachedIds = state.liveDirOrder.get(node.id);
+      if (!cachedIds) {
+        visible.sort(compareNodes);
+        state.liveDirOrder.set(node.id, visible.map((c) => c.id));
+        return visible;
+      }
+      const byId = new Map(visible.map((c) => [c.id, c]));
+      const ordered = [];
+      const seen = new Set();
+      for (const id of cachedIds) {
+        const child = byId.get(id);
+        if (child) {
+          ordered.push(child);
+          seen.add(id);
+        }
+      }
+      const added = visible.filter((c) => !seen.has(c.id)).sort(compareNodes);
+      for (const child of added) ordered.push(child);
+      if (added.length || ordered.length !== cachedIds.length) {
+        state.liveDirOrder.set(node.id, ordered.map((c) => c.id));
+      }
+      return ordered;
+    }
+
     function flattenDirectories() {
       const rows = [];
       const search = computeTreeSearchMatches();
+      let allowLiveResort = !state.scanning;
+      if (state.scanning) {
+        const now = performance.now();
+        if (!isInteractionFrozen(state.dirInteractUntil) && (state.lastDirSortAt === 0 || now - state.lastDirSortAt >= 1200)) {
+          allowLiveResort = true;
+          state.liveDirOrder.clear();
+          state.lastDirSortAt = now;
+        }
+      }
 
       function visit(id) {
         const node = state.nodes.get(id);
@@ -251,7 +369,7 @@
         if (!isExpanded) return;
 
         // Directories always appear BEFORE direct files (Explorer/Finder convention).
-        const children = ctx.visibleChildren(node).sort(compareNodes);
+        const children = orderedChildrenFor(node, allowLiveResort);
         for (const child of children) visit(child.id);
 
         if (hasOwnVisibleFiles(node)) {
@@ -282,15 +400,40 @@
       return rows;
     }
 
+    function syncHeaderSortMarks(element, sortAttr, activeSortKey, sortAsc) {
+      if (!element) return;
+      for (const btn of element.querySelectorAll(`[${sortAttr}]`)) {
+        const active = btn.getAttribute(sortAttr) === activeSortKey;
+        btn.classList.toggle('active-sort', active);
+        const mark = btn.querySelector('.sortmark');
+        if (mark) mark.textContent = active ? (sortAsc ? '▲' : '▼') : '';
+      }
+    }
+
     function updateSortMarks() {
-      renderHeaderFor('directory', $('#directory-header'), 'data-sort', state.sortKey, state.sortAscending);
-      renderHeaderFor('largest', $('#largest-header'), 'data-largest-sort', state.largestSortKey, state.largestSortAscending);
-      renderHeaderFor('extension', $('#extension-header'), 'data-ext-sort', state.extSortKey, state.extSortAscending);
+      syncHeaderSortMarks($('#directory-header'), 'data-sort', state.sortKey, state.sortAscending);
+      syncHeaderSortMarks($('#largest-header'), 'data-largest-sort', state.largestSortKey, state.largestSortAscending);
+      syncHeaderSortMarks($('#extension-header'), 'data-ext-sort', state.extSortKey, state.extSortAscending);
+    }
+
+    function patchRowCells(rowEl, cellHtmls) {
+      if (rowEl._cellHtmls && rowEl._cellHtmls.length === cellHtmls.length && rowEl.children.length === cellHtmls.length) {
+        for (let c = 0; c < cellHtmls.length; c += 1) {
+          if (rowEl._cellHtmls[c] !== cellHtmls[c]) {
+            rowEl.children[c].outerHTML = cellHtmls[c];
+            rowEl._cellHtmls[c] = cellHtmls[c];
+          }
+        }
+      } else {
+        rowEl.innerHTML = cellHtmls.join('');
+        rowEl._cellHtmls = cellHtmls;
+      }
     }
 
     function renderDirectoryCell(col, entry, ctxRow) {
       const { kind } = entry;
       if (col.key === 'name') {
+        const stagedTag = ctxRow.stagingStatus === 'direct' ? '<span class="row-tag staged-tag">staged</span>' : '';
         if (kind === 'dir') {
           const { node, expandable, expanded, isRoot } = ctxRow;
           const rowBadge = node.mounted
@@ -300,7 +443,7 @@
           return `<span class="tree-name" style="--indent:${node.depth}">
             <button class="tree-toggle${expandable ? '' : ' placeholder'}" data-toggle="${node.id}" tabindex="-1" aria-label="${expanded ? 'Collapse' : 'Expand'} ${F.escapeHtml(node.name)}">${F.iconSvg(expanded ? 'chevron-down' : 'chevron-right')}</button>
             ${F.iconSvg(folderIcon)}
-            <span class="name-label">${F.escapeHtml(node.name)}</span>${rowBadge}${node.error ? `<span class="error-mark" role="img" aria-label="${F.escapeHtml(node.error)}" title="${F.escapeHtml(node.error)}">${F.iconSvg('triangle-alert')}</span>` : ''}
+            <span class="name-label">${F.escapeHtml(node.name)}</span>${rowBadge}${stagedTag}${node.error ? `<span class="error-mark" role="img" aria-label="${F.escapeHtml(node.error)}" title="${F.escapeHtml(node.error)}">${F.iconSvg('triangle-alert')}</span>` : ''}
           </span>`;
         }
         const { file } = entry;
@@ -308,7 +451,7 @@
         return `<span class="tree-name" style="--indent:${entry.depth};--file-color:${color}">
           <span class="tree-toggle placeholder" aria-hidden="true"></span>
           ${F.iconSvg('file')}
-          <span class="name-label">${F.escapeHtml(file.name)}</span>
+          <span class="name-label">${F.escapeHtml(file.name)}</span>${stagedTag}
         </span>`;
       }
       if (col.key === 'proportion') {
@@ -349,12 +492,16 @@
       return '<span></span>';
     }
 
-    function renderDirectoryRows() {
+    function renderDirectoryRows(options = {}) {
       if (state.currentTab !== 'all') return;
-      const rows = flattenDirectories();
       const scroll = $('#directory-scroll');
       const spacer = $('#directory-spacer');
       const container = $('#directory-rows');
+      const prevRows = state.visibleRows;
+      const anchor = options.anchorScroll
+        ? captureScrollAnchor(scroll, prevRows, (r) => r.key, state.hoveredDirKey, state.selectedKey)
+        : null;
+      const rows = flattenDirectories();
       const queryActive = Boolean(state.treeQuery.trim());
       if (!rows.length && queryActive && state.rootId !== null) {
         spacer.style.height = '120px';
@@ -363,6 +510,7 @@
         return;
       }
       spacer.style.height = `${rows.length * F.ROW_HEIGHT}px`;
+      if (anchor) applyScrollAnchor(scroll, anchor, rows, (r) => r.key);
       const first = Math.max(0, Math.floor(scroll.scrollTop / F.ROW_HEIGHT) - 8);
       const last = Math.min(rows.length, Math.ceil((scroll.scrollTop + scroll.clientHeight) / F.ROW_HEIGHT) + 8);
       const root = state.nodes.get(state.rootId);
@@ -370,11 +518,28 @@
       const filterColor = state.highlightExtension ? F.colorForExtension(state.highlightExtension) : null;
       const cols = visibleColumns('directory');
       const activeMetric = ctx.metric();
-      const html = [];
 
+      const activeKeys = new Set();
+      for (let i = first; i < last; i += 1) activeKeys.add(rows[i].key);
+
+      const existing = new Map();
+      for (const child of [...container.children]) {
+        const key = child.dataset?.key;
+        if (key && activeKeys.has(key)) existing.set(key, child);
+        else child.remove();
+      }
+
+      let cursor = container.firstElementChild;
       for (let i = first; i < last; i += 1) {
         const entry = rows[i];
         const selected = state.selectedKeys.has(entry.key);
+        const stagingStatus = ctx.getStagingStatus(entry.path);
+        const stagedClass = stagingStatus === 'direct' ? ' is-staged' : stagingStatus === 'covered' ? ' is-staged-covered' : '';
+        const top = `${i * F.ROW_HEIGHT}px`;
+        let cls;
+        let title;
+        let cellHtmls;
+
         if (entry.kind === 'dir') {
           const node = entry.node;
           const expandable = hasExpandableContent(node);
@@ -387,9 +552,10 @@
           const rootPercentage = rootSize === null ? null : size / rootSize;
           const isRoot = node.id === state.rootId;
           const isMuted = Boolean(node.aliasOf || node.mounted);
-          const ctxRow = { node, expandable, expanded, isRoot, physical, logical, percentage, rootPercentage, complete: node.complete, barColor: filterColor };
-          const cells = cols.map((col) => renderDirectoryCell(col, entry, ctxRow)).join('');
-          html.push(`<div class="directory-row${selected ? ' selected' : ''}${isRoot ? ' root-row' : ''}${node.error ? ' partial' : ''}${isMuted ? ' muted-row' : ''}" data-key="${F.escapeHtml(entry.key)}" data-id="${node.id}" style="top:${i * F.ROW_HEIGHT}px;position:absolute;left:0;right:0" title="${F.escapeHtml(directoryTooltip(node))}">${cells}</div>`);
+          const ctxRow = { node, expandable, expanded, isRoot, physical, logical, percentage, rootPercentage, complete: node.complete, barColor: filterColor, stagingStatus };
+          cls = `directory-row${selected ? ' selected' : ''}${stagedClass}${isRoot ? ' root-row' : ''}${node.error ? ' partial' : ''}${isMuted ? ' muted-row' : ''}`;
+          title = directoryTooltip(node);
+          cellHtmls = cols.map((col) => renderDirectoryCell(col, entry, ctxRow));
         } else {
           const file = entry.file;
           const parent = state.nodes.get(entry.parentId);
@@ -402,13 +568,37 @@
             percentage,
             rootPercentage,
             complete: true,
-            barColor: filterColor || F.colorForExtension(file.extension)
+            barColor: filterColor || F.colorForExtension(file.extension),
+            stagingStatus
           };
-          const cells = cols.map((col) => renderDirectoryCell(col, entry, ctxRow)).join('');
-          html.push(`<div class="directory-row file-row${selected ? ' selected' : ''}" data-key="${F.escapeHtml(entry.key)}" data-file-path="${F.escapeHtml(file.path)}" data-parent-id="${entry.parentId}" data-extension="${F.escapeHtml(file.extension)}" style="top:${i * F.ROW_HEIGHT}px;position:absolute;left:0;right:0" title="${F.escapeHtml(file.path)}">${cells}</div>`);
+          cls = `directory-row file-row${selected ? ' selected' : ''}${stagedClass}`;
+          title = file.path;
+          cellHtmls = cols.map((col) => renderDirectoryCell(col, entry, ctxRow));
         }
+
+        let rowEl = existing.get(entry.key);
+        if (!rowEl) {
+          rowEl = document.createElement('div');
+          rowEl.dataset.key = entry.key;
+          if (entry.kind === 'dir') {
+            rowEl.dataset.id = String(entry.node.id);
+          } else {
+            rowEl.dataset.filePath = entry.file.path;
+            rowEl.dataset.parentId = String(entry.parentId);
+            rowEl.dataset.extension = entry.file.extension;
+          }
+          rowEl.style.position = 'absolute';
+          rowEl.style.left = '0';
+          rowEl.style.right = '0';
+        }
+        if (rowEl.className !== cls) rowEl.className = cls;
+        if (rowEl.style.top !== top) rowEl.style.top = top;
+        if (rowEl.title !== title) rowEl.title = title;
+        patchRowCells(rowEl, cellHtmls);
+
+        if (rowEl !== cursor) container.insertBefore(rowEl, cursor);
+        else cursor = cursor.nextElementSibling;
       }
-      container.innerHTML = html.join('');
       updateSortMarks();
     }
 
@@ -420,6 +610,7 @@
       const top = index * F.ROW_HEIGHT;
       if (top < scroll.scrollTop || top + F.ROW_HEIGHT > scroll.scrollTop + scroll.clientHeight) {
         scroll.scrollTop = Math.max(0, top - scroll.clientHeight / 2);
+        renderDirectoryRows();
       }
     }
 
@@ -431,17 +622,48 @@
       }
     }
 
-    function sortExtensions() {
+    function compareExtensions(left, right) {
       const key = state.extSortKey;
       const m = ctx.metric();
-      state.sortedExtensions = [...state.extensions.values()].sort((left, right) => {
-        let diff = 0;
-        if (key === 'extension') diff = F.displayExtension(left.extension).localeCompare(F.displayExtension(right.extension));
-        else if (key === 'count') diff = (left.count || 0) - (right.count || 0);
-        else diff = (left[m] || 0) - (right[m] || 0);
-        if (diff === 0) diff = left.extension.localeCompare(right.extension);
-        return state.extSortAscending ? diff : -diff;
-      });
+      let diff = 0;
+      if (key === 'extension') diff = F.displayExtension(left.extension).localeCompare(F.displayExtension(right.extension));
+      else if (key === 'count') diff = (left.count || 0) - (right.count || 0);
+      else diff = (left[m] || 0) - (right[m] || 0);
+      if (diff === 0) diff = left.extension.localeCompare(right.extension);
+      return state.extSortAscending ? diff : -diff;
+    }
+
+    function sortExtensions(force = false) {
+      const all = [...state.extensions.values()];
+      if (!state.scanning || force) {
+        state.sortedExtensions = all.sort(compareExtensions);
+        state.liveExtOrder = state.sortedExtensions.map((g) => g.extension);
+        return;
+      }
+      const now = performance.now();
+      const allowResort = !isInteractionFrozen(state.extInteractUntil)
+        && (state.lastExtSortAt === 0 || now - state.lastExtSortAt >= 1200);
+      if (allowResort || !state.liveExtOrder.length) {
+        state.sortedExtensions = all.sort(compareExtensions);
+        state.liveExtOrder = state.sortedExtensions.map((g) => g.extension);
+        state.lastExtSortAt = now;
+        return;
+      }
+      const ordered = [];
+      const seen = new Set();
+      for (const ext of state.liveExtOrder) {
+        const group = state.extensions.get(ext);
+        if (group) {
+          ordered.push(group);
+          seen.add(ext);
+        }
+      }
+      const added = all.filter((g) => !seen.has(g.extension)).sort(compareExtensions);
+      for (const group of added) ordered.push(group);
+      state.sortedExtensions = ordered;
+      if (added.length || ordered.length !== state.liveExtOrder.length) {
+        state.liveExtOrder = ordered.map((g) => g.extension);
+      }
     }
 
     function mergeExtensions(groups) {
@@ -489,14 +711,58 @@
         shownWeight += value;
         const active = group.extension === state.highlightExtension;
         const dimmed = Boolean(state.highlightExtension && !active);
-        segments.push(`<button type="button" class="composition-seg${active ? ' active' : ''}${dimmed ? ' dimmed' : ''}" data-bar-ext="${F.escapeHtml(group.extension)}" style="flex:${value};background:${F.colorForExtension(group.extension)}" title="${F.escapeHtml(F.displayExtension(group.extension))} · ${F.formatBytes(value)} (${F.formatPercent(value / total)}) — click to filter" aria-label="Filter ${F.escapeHtml(F.displayExtension(group.extension))}"></button>`);
+        segments.push({
+          key: `ext:${group.extension}`,
+          ext: group.extension,
+          isButton: true,
+          cls: `composition-seg${active ? ' active' : ''}${dimmed ? ' dimmed' : ''}`,
+          flex: String(value),
+          bg: F.colorForExtension(group.extension),
+          title: `${F.displayExtension(group.extension)} · ${F.formatBytes(value)} (${F.formatPercent(value / total)}) — click to filter`,
+          ariaLabel: `Filter ${F.displayExtension(group.extension)}`
+        });
       }
       const remainder = Math.max(0, total - shownWeight);
       if (remainder > 0 && bySize.length > segments.length) {
         const dimmed = Boolean(state.highlightExtension);
-        segments.push(`<span class="composition-seg${dimmed ? ' dimmed' : ''}" style="flex:${remainder};background:#455365" title="Other file types · ${F.formatBytes(remainder)} (${F.formatPercent(remainder / total)})"></span>`);
+        segments.push({
+          key: '__other__',
+          ext: null,
+          isButton: false,
+          cls: `composition-seg${dimmed ? ' dimmed' : ''}`,
+          flex: String(remainder),
+          bg: '#455365',
+          title: `Other file types · ${F.formatBytes(remainder)} (${F.formatPercent(remainder / total)})`,
+          ariaLabel: null
+        });
       }
-      bar.innerHTML = segments.join('');
+
+      const activeKeys = new Set(segments.map((s) => s.key));
+      const existing = new Map();
+      for (const child of [...bar.children]) {
+        const key = child.dataset?.segKey;
+        if (key && activeKeys.has(key)) existing.set(key, child);
+        else child.remove();
+      }
+      let cursor = bar.firstElementChild;
+      for (const seg of segments) {
+        let el = existing.get(seg.key);
+        if (!el) {
+          el = document.createElement(seg.isButton ? 'button' : 'span');
+          if (seg.isButton) {
+            el.type = 'button';
+            el.dataset.barExt = seg.ext;
+          }
+          el.dataset.segKey = seg.key;
+          el.style.background = seg.bg;
+        }
+        if (el.className !== seg.cls) el.className = seg.cls;
+        if (el.style.flexGrow !== seg.flex) el.style.flex = seg.flex;
+        if (el.title !== seg.title) el.title = seg.title;
+        if (seg.ariaLabel && el.getAttribute('aria-label') !== seg.ariaLabel) el.setAttribute('aria-label', seg.ariaLabel);
+        if (el !== cursor) bar.insertBefore(el, cursor);
+        else cursor = cursor.nextElementSibling;
+      }
     }
 
     function renderExtensionCell(col, group, color, share, m) {
@@ -509,14 +775,19 @@
       return '<span></span>';
     }
 
-    function renderExtensions() {
+    function renderExtensions(options = {}) {
       const m = ctx.metric();
       const total = [...state.extensions.values()].reduce((sum, group) => sum + (group[m] || 0), 0);
       renderCompositionBar(total);
 
-      const rows = filteredExtensionsList();
       const scroll = $('#extension-scroll');
       const entire = $('#extension-rows');
+      const prevRows = state.visibleExtensionRows || [];
+      const anchor = options.anchorScroll
+        ? captureScrollAnchor(scroll, prevRows, (g) => g.extension, state.hoveredExtKey, state.highlightExtension || state.pendingExtension)
+        : null;
+      const rows = filteredExtensionsList();
+      state.visibleExtensionRows = rows;
       entire.style.position = 'relative';
       entire.setAttribute('aria-busy', String(state.filtering));
 
@@ -525,21 +796,58 @@
         entire.innerHTML = `<div class="empty-list">No types match “${F.escapeHtml(state.extensionQuery.trim())}”.</div>`;
       } else {
         entire.style.height = `${rows.length * F.ROW_HEIGHT}px`;
+        if (anchor) applyScrollAnchor(scroll, anchor, rows, (g) => g.extension);
         const first = Math.max(0, Math.floor(scroll.scrollTop / F.ROW_HEIGHT) - 5);
         const last = Math.min(rows.length, Math.ceil((scroll.scrollTop + scroll.clientHeight) / F.ROW_HEIGHT) + 5);
         const cols = visibleColumns('extension');
-        const html = [];
+
+        const activeExts = new Set();
+        for (let i = first; i < last; i += 1) activeExts.add(rows[i].extension);
+
+        const existing = new Map();
+        for (const child of [...entire.children]) {
+          const ext = child.dataset?.extension;
+          if (ext && activeExts.has(ext)) existing.set(ext, child);
+          else child.remove();
+        }
+
+        let cursor = entire.firstElementChild;
         for (let i = first; i < last; i += 1) {
           const group = rows[i];
           const selected = group.extension === state.highlightExtension || group.extension === state.pendingExtension;
           const pending = group.extension === state.pendingExtension;
           const color = F.colorForExtension(group.extension);
           const share = group[m] / Math.max(1, total);
+          const sharePct = `${Math.min(100, share * 100).toFixed(1)}%`;
           const desc = F.descriptionForExtension(group.extension);
-          const cells = cols.map((col) => renderExtensionCell(col, group, color, share, m)).join('');
-          html.push(`<div class="extension-row${selected ? ' selected' : ''}${pending ? ' pending' : ''}" data-extension="${F.escapeHtml(group.extension)}" style="top:${i * F.ROW_HEIGHT}px;position:absolute;left:0;right:0;--row-color:${color};--share:${Math.min(100, share * 100).toFixed(1)}%" role="button" tabindex="0" aria-pressed="${selected}" aria-busy="${pending}" aria-label="Filter ${F.escapeHtml(F.displayExtension(group.extension))} files" title="${F.escapeHtml(F.displayExtension(group.extension))} — ${F.escapeHtml(desc)} (${F.formatNumber(group.count)} files)">${cells}</div>`);
+          const cls = `extension-row${selected ? ' selected' : ''}${pending ? ' pending' : ''}`;
+          const top = `${i * F.ROW_HEIGHT}px`;
+          const title = `${F.displayExtension(group.extension)} — ${desc} (${F.formatNumber(group.count)} files)`;
+          const cellHtmls = cols.map((col) => renderExtensionCell(col, group, color, share, m));
+
+          let rowEl = existing.get(group.extension);
+          if (!rowEl) {
+            rowEl = document.createElement('div');
+            rowEl.dataset.extension = group.extension;
+            rowEl.setAttribute('role', 'button');
+            rowEl.tabIndex = 0;
+            rowEl.setAttribute('aria-label', `Filter ${F.displayExtension(group.extension)} files`);
+            rowEl.style.position = 'absolute';
+            rowEl.style.left = '0';
+            rowEl.style.right = '0';
+            rowEl.style.setProperty('--row-color', color);
+          }
+          if (rowEl.className !== cls) rowEl.className = cls;
+          if (rowEl.style.top !== top) rowEl.style.top = top;
+          if (rowEl.style.getPropertyValue('--share') !== sharePct) rowEl.style.setProperty('--share', sharePct);
+          if (rowEl.getAttribute('aria-pressed') !== String(selected)) rowEl.setAttribute('aria-pressed', String(selected));
+          if (rowEl.getAttribute('aria-busy') !== String(pending)) rowEl.setAttribute('aria-busy', String(pending));
+          if (rowEl.title !== title) rowEl.title = title;
+          patchRowCells(rowEl, cellHtmls);
+
+          if (rowEl !== cursor) entire.insertBefore(rowEl, cursor);
+          else cursor = cursor.nextElementSibling;
         }
-        entire.innerHTML = html.join('');
       }
       $('#extension-count').textContent = state.extensionQuery.trim()
         ? `${rows.length}/${state.sortedExtensions.length}`
@@ -576,8 +884,11 @@
       return filtered;
     }
 
-    function renderLargestCell(col, file, folder, color) {
-      if (col.key === 'name') return `<span class="largest-name">${F.escapeHtml(file.name)}</span>`;
+    function renderLargestCell(col, file, folder, color, stagingStatus) {
+      if (col.key === 'name') {
+        const tag = stagingStatus === 'direct' ? '<span class="row-tag staged-tag">staged</span>' : '';
+        return `<span class="largest-name-wrap"><span class="largest-name">${F.escapeHtml(file.name)}</span>${tag}</span>`;
+      }
       if (col.key === 'folder') return `<span class="largest-folder">${F.escapeHtml(folder)}</span>`;
       if (col.key === 'physical') return `<span class="num-col" title="${F.formatNumber(file.physical)} bytes">${F.formatBytes(file.physical)}</span>`;
       if (col.key === 'logical') return `<span class="num-col" title="${F.formatNumber(file.logical)} bytes">${F.formatBytes(file.logical)}</span>`;
@@ -613,8 +924,10 @@
         const folder = file.path.slice(0, -file.name.length).replace(/[\\/]$/, '');
         const color = F.colorForExtension(file.extension);
         const selected = state.selectedLargestPaths.has(file.path);
-        const cells = cols.map((col) => renderLargestCell(col, file, folder, color)).join('');
-        return `<div class="largest-row${selected ? ' selected' : ''}" data-path="${F.escapeHtml(file.path)}" data-extension="${F.escapeHtml(file.extension)}" title="${F.escapeHtml(file.path)} — double-click to ${ctx.isRemote() ? 'copy path' : 'open'}, right-click for actions">${cells}</div>`;
+        const stagingStatus = ctx.getStagingStatus(file.path);
+        const stagedClass = stagingStatus === 'direct' ? ' is-staged' : stagingStatus === 'covered' ? ' is-staged-covered' : '';
+        const cells = cols.map((col) => renderLargestCell(col, file, folder, color, stagingStatus)).join('');
+        return `<div class="largest-row${selected ? ' selected' : ''}${stagedClass}" data-path="${F.escapeHtml(file.path)}" data-extension="${F.escapeHtml(file.extension)}" title="${F.escapeHtml(file.path)} — double-click to ${ctx.isRemote() ? 'copy path' : 'open'}, right-click for actions">${cells}</div>`;
       }).join('');
       updateSortMarks();
     }
@@ -673,13 +986,15 @@
       }
 
       const selectedItems = ctx.getSelectedItems();
+      const removable = ctx.getRemovableTargets(selectedItems);
+      const allStaged = removable.length > 0 && removable.every((item) => ctx.getStagingStatus(item.path) === 'direct');
       if (selectedItems.length > 1) {
         const pruned = F.pruneNestedItems(selectedItems);
         const totalSize = pruned.reduce((sum, item) => sum + (item.size || 0), 0);
         const dirs = selectedItems.filter((item) => item.kind === 'dir').length;
         const files = selectedItems.length - dirs;
         const breakdown = [dirs ? `${dirs} folder${dirs === 1 ? '' : 's'}` : '', files ? `${files} file${files === 1 ? '' : 's'}` : ''].filter(Boolean).join(' · ');
-        const canDelete = ctx.getRemovableTargets().length > 0;
+        const canDelete = removable.length > 0;
         detail.innerHTML = `
           <div class="detail-badge">${F.iconSvg('layers')}</div>
           <div class="detail-content">
@@ -688,6 +1003,7 @@
           </div>
           <div class="detail-actions">
             <button type="button" class="detail-action-btn" data-detail-action="copy" title="Copy selected paths">${F.iconSvg('copy')}</button>
+            ${canDelete ? `<button type="button" class="detail-action-btn${allStaged ? ' staged-active' : ''}" data-detail-action="stage" title="${allStaged ? 'Remove selected from staging' : 'Stage selected for deletion'}">${F.iconSvg('archive-x')}</button>` : ''}
             ${canDelete ? `<button type="button" class="detail-action-btn danger-icon" data-detail-action="delete" title="Delete selected permanently (Del)">${F.iconSvg('trash-2')}</button>` : ''}
           </div>
         `;
@@ -697,6 +1013,7 @@
       if (selectedItems.length === 1 && selectedItems[0].kind === 'file') {
         const item = selectedItems[0];
         const color = F.colorForExtension(item.extension || F.EMPTY_EXTENSION);
+        const stStatus = ctx.getStagingStatus(item.path);
         detail.innerHTML = `
           <div class="detail-badge"><span class="detail-dot" style="background:${color}"></span></div>
           <div class="detail-content">
@@ -706,6 +1023,7 @@
           <div class="detail-actions">
             ${ctx.isRemote() ? '' : `<button type="button" class="detail-action-btn" data-detail-action="reveal" title="Reveal in file manager">${F.iconSvg('folder-search')}</button>`}
             <button type="button" class="detail-action-btn" data-detail-action="copy" title="Copy path">${F.iconSvg('copy')}</button>
+            <button type="button" class="detail-action-btn${stStatus ? ' staged-active' : ''}" data-detail-action="stage" title="${stStatus === 'direct' ? 'Remove from staging' : stStatus === 'covered' ? 'Covered by staged parent folder' : 'Stage for deletion'}">${F.iconSvg('archive-x')}</button>
             <button type="button" class="detail-action-btn danger-icon" data-detail-action="delete" title="Delete permanently (Del)">${F.iconSvg('trash-2')}</button>
           </div>
         `;
@@ -715,6 +1033,7 @@
       const node = ctx.selectedNode();
       if (node) {
         const canDelete = node.id !== state.rootId;
+        const stStatus = canDelete ? ctx.getStagingStatus(node.path) : null;
         detail.innerHTML = `
           <div class="detail-badge folder-badge">${F.iconSvg(node.id === state.rootId ? 'hard-drive' : 'folder')}</div>
           <div class="detail-content">
@@ -724,6 +1043,7 @@
           <div class="detail-actions">
             ${ctx.isRemote() ? '' : `<button type="button" class="detail-action-btn" data-detail-action="reveal" title="Reveal in file manager">${F.iconSvg('folder-search')}</button>`}
             <button type="button" class="detail-action-btn" data-detail-action="copy" title="Copy path">${F.iconSvg('copy')}</button>
+            ${canDelete ? `<button type="button" class="detail-action-btn${stStatus ? ' staged-active' : ''}" data-detail-action="stage" title="${stStatus === 'direct' ? 'Remove from staging' : stStatus === 'covered' ? 'Covered by staged parent folder' : 'Stage for deletion'}">${F.iconSvg('archive-x')}</button>` : ''}
             ${canDelete ? `<button type="button" class="detail-action-btn danger-icon" data-detail-action="delete" title="Delete permanently (Del)">${F.iconSvg('trash-2')}</button>` : ''}
           </div>
         `;
@@ -770,6 +1090,7 @@
     return {
       applyColumnLayouts,
       openColumnMenu,
+      invalidateLiveOrder,
       ensureFilesLoaded,
       hasExpandableContent,
       renderDirectoryRows,

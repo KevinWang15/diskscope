@@ -22,10 +22,35 @@ class NodeFileSystem {
     return {
       dev: String(stat.dev),
       ino: String(stat.ino),
+      nlink: Number(stat.nlink),
       size: Number(stat.size),
       blocks: Number(stat.blocks),
       mtimeMs: Number.isFinite(mtimeMs) ? mtimeMs : 0,
       birthtimeMs: Number.isFinite(birthtimeMs) && birthtimeMs > 0 ? birthtimeMs : 0,
+      isFile: () => stat.isFile(),
+      isDirectory: () => stat.isDirectory()
+    };
+  }
+
+  async lstat(target) {
+    const stat = await this.promises.lstat(target);
+    let dev = String(stat.dev);
+    let ino = String(stat.ino);
+    if (stat.ino > Number.MAX_SAFE_INTEGER) {
+      const big = await this.promises.lstat(target, { bigint: true });
+      dev = String(big.dev);
+      ino = String(big.ino);
+    }
+    const mtimeMs = Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : 0;
+    const birthtimeMs = Number.isFinite(stat.birthtimeMs) && stat.birthtimeMs > 0 ? stat.birthtimeMs : 0;
+    return {
+      dev,
+      ino,
+      nlink: Number.isFinite(stat.nlink) ? stat.nlink : 1,
+      size: Number.isFinite(stat.size) ? stat.size : 0,
+      blocks: stat.blocks,
+      mtimeMs,
+      birthtimeMs,
       isFile: () => stat.isFile(),
       isDirectory: () => stat.isDirectory()
     };

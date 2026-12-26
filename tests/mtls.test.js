@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const fs = require('node:fs');
 const tls = require('node:tls');
+const net = require('node:net');
 const { spawn } = require('node:child_process');
 const { generateEphemeralIdentity } = require('../src/remote/x509');
 const {
@@ -62,33 +63,66 @@ test('client pin and connection bundle codecs round-trip and contain no private 
 
   assert.throws(() => decodeConnectionBundle('dsconn1:short'), /Invalid connection bundle format/);
   assert.throws(() => decodeConnectionBundle('dsconn1:' + 'A'.repeat(64)), /Could not decode/);
+  assert.throws(() => decodeConnectionBundle(pin), /That looks like a Client Key/);
 });
 
-test('mTLS rejects unauthorized clients (wrong key or missing cert) and rejects MITM servers', async (t) => {
+test('mTLS rejects unauthorized clients (wrong key or missing cert) and rejects MITM servers with clear errors', async (t) => {
   const legitClient = generateEphemeralIdentity({ role: 'client', commonName: 'Legit Client' });
   const rogueClient = generateEphemeralIdentity({ role: 'client', commonName: 'Rogue Client' });
-  const serverId = generateEphemeralIdentity({ role: 'server', commonName: 'Legit Server', sanEntries: ['127.0.0.1'] });
   const mitmServerId = generateEphemeralIdentity({ role: 'server', commonName: 'MITM Server', sanEntries: ['127.0.0.1'] });
 
+  const serverLogs = [];
   const agent = new RemoteAgentServer({
     clientPin: encodeClientPin(legitClient.fingerprintBytes),
     bind: '127.0.0.1',
-    port: 0
+    port: 0,
+    onLog: (msg) => serverLogs.push(msg)
   });
   const info = await agent.start();
   t.after(() => agent.close());
 
-  // 1. Rogue client with a different keypair is rejected by server.
-  await assert.rejects(async () => {
-    const client = await RemoteScanClient.connect({
-      bundleString: info.bundle,
-      clientIdentity: rogueClient,
-      timeoutMs: 3000
-    });
-    client.dispose();
-  });
+  // 1a. Rogue client caught immediately by bundle pre-flight hint with clear mismatch explanation.
+  await assert.rejects(
+    async () => {
+      const client = await RemoteScanClient.connect({
+        bundleString: info.bundle,
+        clientIdentity: rogueClient,
+        timeoutMs: 3000
+      });
+      client.dispose();
+    },
+    (err) => {
+      assert.equal(err.code, 'CLIENT_KEY_MISMATCH');
+      assert.match(err.message, /Client Key mismatch/i);
+      assert.match(err.message, /Step 2/i);
+      return true;
+    }
+  );
 
-  // 2. Client with NO certificate at all is rejected by server.
+  // 1b. Rogue client bypassing pre-flight (e.g. legacy bundle) still gets a clear server-sent TLS rejection reason.
+  await assert.rejects(
+    async () => {
+      const client = await RemoteScanClient.connect({
+        bundleString: info.bundle,
+        clientIdentity: rogueClient,
+        timeoutMs: 3000,
+        skipPinPreflight: true
+      });
+      client.dispose();
+    },
+    (err) => {
+      assert.equal(err.code, 'CLIENT_KEY_MISMATCH');
+      assert.match(err.message, /Client Key mismatch/i);
+      assert.match(err.message, /Restart diskscope-agent/i);
+      return true;
+    }
+  );
+  assert.ok(
+    serverLogs.some((line) => line.includes('Client Key mismatch') && line.includes('agent expects')),
+    `Expected informative server rejection log, got: ${serverLogs.join('\n')}`
+  );
+
+  // 2. Client with NO certificate at all is rejected by server with structured err frame (never authorized).
   const bundle = decodeConnectionBundle(info.bundle);
   await assert.rejects(async () => {
     await new Promise((resolve, reject) => {
@@ -107,13 +141,16 @@ test('mTLS rejects unauthorized clients (wrong key or missing cert) and rejects 
       sock.on('data', (d) => { received += d; });
       sock.once('close', () => {
         if (received.includes('"ok":true')) resolve();
-        else reject(new Error('Server closed connection without authorizing unauthenticated client'));
+        else {
+          assert.match(received, /CLIENT_CERT_MISSING/);
+          reject(new Error('Server closed connection without authorizing unauthenticated client'));
+        }
       });
       sock.once('error', reject);
     });
   });
 
-  // 3. MITM server with a different certificate is rejected by client during TLS handshake.
+  // 3. MITM server (or restarted agent on same port) with a different certificate yields a clear mismatch message.
   const mitmServer = createMtlsServer({
     identity: mitmServerId,
     expectedClientFingerprintBytes: legitClient.fingerprintBytes,
@@ -130,7 +167,65 @@ test('mTLS rejects unauthorized clients (wrong key or missing cert) and rejects 
       serverCertPem: bundle.serverCertPem,
       expectedServerFingerprintBytes: bundle.fingerprintBytes,
       timeoutMs: 3000
-    })
+    }),
+    (err) => {
+      assert.equal(err.code, 'SERVER_CERT_MISMATCH');
+      assert.match(err.message, /Server certificate mismatch/i);
+      assert.match(err.message, /newly printed bundle/i);
+      return true;
+    }
+  );
+
+  // 4. Plain non-TLS TCP server on the target port yields a clear protocol error instead of raw OpenSSL text.
+  const plainSockets = new Set();
+  const plainServer = net.createServer((sock) => {
+    plainSockets.add(sock);
+    sock.once('close', () => plainSockets.delete(sock));
+    sock.on('error', () => {});
+    sock.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+  });
+  await new Promise((r) => plainServer.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => {
+    plainServer.close(r);
+    for (const s of plainSockets) s.destroy();
+  }));
+
+  await assert.rejects(
+    connectMtls({
+      hosts: ['127.0.0.1'],
+      port: plainServer.address().port,
+      identity: legitClient,
+      serverCertPem: bundle.serverCertPem,
+      expectedServerFingerprintBytes: bundle.fingerprintBytes,
+      timeoutMs: 3000
+    }),
+    (err) => {
+      assert.equal(err.code, 'WRONG_PROTOCOL');
+      assert.match(err.message, /did not respond with TLS 1\.3/i);
+      return true;
+    }
+  );
+
+  // 5. Connection refused on an unused port reports an actionable message (and summarizes multiple hosts).
+  const probe = net.createServer();
+  await new Promise((r) => probe.listen(0, '127.0.0.1', r));
+  const closedPort = probe.address().port;
+  await new Promise((r) => probe.close(r));
+
+  await assert.rejects(
+    connectMtls({
+      hosts: ['127.0.0.1'],
+      port: closedPort,
+      identity: legitClient,
+      serverCertPem: bundle.serverCertPem,
+      expectedServerFingerprintBytes: bundle.fingerprintBytes,
+      timeoutMs: 2000
+    }),
+    (err) => {
+      assert.equal(err.code, 'ECONNREFUSED');
+      assert.match(err.message, /Connection refused by 127\.0\.0\.1:/);
+      return true;
+    }
   );
 });
 

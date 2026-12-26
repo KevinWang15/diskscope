@@ -1,7 +1,7 @@
 'use strict';
 
 const os = require('node:os');
-const { ScanService, DirectScanRunner } = require('../core/scan-service');
+const { ScanService } = require('../core/scan-service');
 const { NodeFileSystem } = require('../core/filesystem');
 const { generateEphemeralIdentity } = require('./x509');
 const { decodeClientPin, encodeConnectionBundle } = require('./bundle');
@@ -26,7 +26,7 @@ class RemoteAgentServer {
     this.filesystem = options.filesystem || new NodeFileSystem();
     this.scanService = new ScanService({
       filesystem: this.filesystem,
-      runner: options.runner || new DirectScanRunner(this.filesystem),
+      runner: options.runner,
       defaultDirectory: this.defaultDirectory,
       rootJail: this.rootJail,
       version: this.version
@@ -178,7 +178,10 @@ class RemoteAgentServer {
       expectedClientFingerprintBytes: this.clientPin.fingerprintBytes,
       onAuthorizedConnection: (socket, auth) => this.attachAuthorizedClient(socket, auth),
       onRejectedConnection: (error, socket) => {
-        this.onLog(`Rejected unauthorized connection from ${socket.remoteAddress || 'unknown'}: ${error.message}`);
+        this.onLog(`Rejected unauthorized connection from ${socket.remoteAddress || 'unknown'}: ${error.serverLogMessage || error.message}`);
+      },
+      onTlsError: (reason, _error, socket) => {
+        this.onLog(`TLS handshake failed from ${socket?.remoteAddress || 'unknown'}: ${reason}`);
       }
     });
 
@@ -199,7 +202,8 @@ class RemoteAgentServer {
       serverCertDer: this.identity.certDer,
       hostname: os.hostname(),
       platform: process.platform,
-      rootJail: this.rootJail
+      rootJail: this.rootJail,
+      clientPin: this.clientPin.pin
     });
 
     this.resetIdleTimer();
@@ -235,7 +239,10 @@ class RemoteAgentServer {
     if (this.server) {
       const srv = this.server;
       this.server = null;
-      await new Promise((resolve) => srv.close(() => resolve()));
+      await new Promise((resolve) => {
+        srv.close(() => resolve());
+        srv.destroyAllSockets?.();
+      });
     }
   }
 }

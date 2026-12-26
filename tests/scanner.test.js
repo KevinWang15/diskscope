@@ -6,7 +6,9 @@ const path = require('node:path');
 const fs = require('node:fs');
 const { Worker } = require('node:worker_threads');
 const { extensionOf, allocatedSize, NodeFileSystem } = require('../src/core/filesystem');
-const { ScanService, DirectScanRunner } = require('../src/core/scan-service');
+const { ScanService, DirectScanRunner, ParallelScanRunner } = require('../src/core/scan-service');
+const { createScanSession } = require('../src/core/scanner-engine');
+const { createParallelScanSession, ParallelScanPool } = require('../src/core/parallel-scanner');
 
 const workerPath = path.join(__dirname, '..', 'src', 'core', 'scanner-worker.js');
 
@@ -217,4 +219,228 @@ test('a cancelled scan sends no completed aggregate and exits quietly', async (t
   worker.postMessage({ type: 'cancel', jobId: 9 });
   assert.equal(await result, false);
   await worker.terminate();
+});
+
+async function makeParityFixture() {
+  const directory = await fs.promises.mkdtemp(path.join(__dirname, '.parity-fixture-'));
+  await fs.promises.mkdir(path.join(directory, 'alpha', 'nested', 'deep'), { recursive: true });
+  await fs.promises.mkdir(path.join(directory, 'beta', 'sub1'), { recursive: true });
+  await fs.promises.mkdir(path.join(directory, 'beta', 'sub2'), { recursive: true });
+  await fs.promises.mkdir(path.join(directory, 'empty'));
+
+  await fs.promises.writeFile(path.join(directory, 'README'), Buffer.alloc(24, 1));
+  await fs.promises.writeFile(path.join(directory, '.gitignore'), Buffer.alloc(12, 2));
+  await fs.promises.writeFile(path.join(directory, 'zero.log'), Buffer.alloc(0));
+  await fs.promises.writeFile(path.join(directory, 'report.TXT'), Buffer.alloc(80, 3));
+  await fs.promises.writeFile(path.join(directory, 'archive.tar.GZ'), Buffer.alloc(240, 4));
+  // Hard link in same directory + hard link in a DIFFERENT directory
+  await fs.promises.link(path.join(directory, 'archive.tar.GZ'), path.join(directory, 'archive-same-dir.gz'));
+  await fs.promises.link(path.join(directory, 'archive.tar.GZ'), path.join(directory, 'beta', 'sub1', 'archive-cross-dir.gz'));
+  // Files spread across subtrees
+  await fs.promises.writeFile(path.join(directory, 'alpha', 'data.json'), Buffer.alloc(45, 5));
+  await fs.promises.writeFile(path.join(directory, 'alpha', 'nested', 'image.PNG'), Buffer.alloc(150, 6));
+  await fs.promises.writeFile(path.join(directory, 'alpha', 'nested', 'deep', 'video.mp4'), Buffer.alloc(512, 7));
+  await fs.promises.writeFile(path.join(directory, 'beta', 'sub2', 'notes.txt'), Buffer.alloc(64, 8));
+  // Symlinks (file symlink + recursive dir symlink) must be ignored without loops
+  try {
+    await fs.promises.symlink(path.join(directory, 'report.TXT'), path.join(directory, 'link-to-file.txt'));
+  } catch (error) {
+    if (error.code !== 'EPERM' && error.code !== 'EACCES') throw error;
+  }
+  try {
+    await fs.promises.symlink(
+      directory,
+      path.join(directory, 'beta', 'loop-to-root'),
+      process.platform === 'win32' ? 'junction' : 'dir'
+    );
+  } catch (error) {
+    if (error.code !== 'EPERM' && error.code !== 'EACCES') throw error;
+  }
+  return directory;
+}
+
+function runServiceScan(service, rootPath) {
+  return new Promise((resolve, reject) => {
+    const nodesById = new Map();
+    const addedIds = new Set();
+    let lastProgress = null;
+    const onBatch = (batch) => {
+      lastProgress = batch.progress;
+      for (const record of batch.records) {
+        if (record.op === 'add') {
+          if (record.node.parentId !== null) {
+            assert.ok(addedIds.has(record.node.parentId), `Parent ${record.node.parentId} must be added before child ${record.node.id}`);
+          }
+          addedIds.add(record.node.id);
+          nodesById.set(record.node.id, { ...record.node });
+        } else if (record.op === 'done') {
+          const existing = nodesById.get(record.node.id);
+          assert.ok(existing, `done record ${record.node.id} must follow its add record`);
+          Object.assign(existing, record.node);
+        }
+      }
+    };
+    const onState = (state) => {
+      if (state.status === 'complete') {
+        service.off('scan:batch', onBatch);
+        service.off('scan:state', onState);
+        const byPath = new Map();
+        for (const node of nodesById.values()) byPath.set(node.path, node);
+        resolve({ jobId: state.jobId, byPath, largest: state.largest, progress: lastProgress });
+      } else if (state.status === 'error') {
+        service.off('scan:batch', onBatch);
+        service.off('scan:state', onState);
+        reject(new Error(state.error));
+      }
+    };
+    service.on('scan:batch', onBatch);
+    service.on('scan:state', onState);
+    service.startScan(rootPath).catch(reject);
+  });
+}
+
+test('ParallelScanRunner achieves exact parity with DirectScanRunner across hard links, symlinks, and extensions', async (t) => {
+  const fixture = await makeParityFixture();
+  t.after(() => fs.promises.rm(fixture, { recursive: true, force: true }));
+
+  const filesystem = new NodeFileSystem();
+  const directService = new ScanService({ filesystem, runner: new DirectScanRunner(filesystem) });
+  const parallelService = new ScanService({
+    filesystem,
+    runner: new ParallelScanRunner(filesystem, { maxWorkers: 4, localBudget: 2 })
+  });
+  t.after(() => {
+    directService.dispose();
+    parallelService.dispose();
+  });
+
+  const direct = await runServiceScan(directService, fixture);
+  const parallel = await runServiceScan(parallelService, fixture);
+
+  // Exact global progress parity (including cross-directory hard-link dedup and symlink exclusion)
+  assert.deepEqual(parallel.progress, direct.progress);
+  assert.equal(parallel.byPath.size, direct.byPath.size);
+  assert.equal(parallel.byPath.size, 8);
+
+  // Root totals must match byte-for-byte
+  const directRoot = direct.byPath.get(fixture);
+  const parallelRoot = parallel.byPath.get(fixture);
+  assert.equal(parallelRoot.logical, directRoot.logical);
+  assert.equal(parallelRoot.physical, directRoot.physical);
+  assert.equal(parallelRoot.fileCount, directRoot.fileCount);
+  assert.equal(parallelRoot.directoryCount, directRoot.directoryCount);
+  assert.equal(parallelRoot.lastModified, directRoot.lastModified);
+  assert.equal(parallelRoot.created, directRoot.created);
+  assert.equal(parallelRoot.dominantExtension, directRoot.dominantExtension);
+  assert.equal(parallelRoot.dominantLogical, directRoot.dominantLogical);
+  assert.equal(parallelRoot.dominantPhysical, directRoot.dominantPhysical);
+
+  // Every directory without the cross-dir hard link must match on all fields;
+  // root + beta/sub1 combined must still preserve exact totals regardless of which hard-link copy was visited first
+  for (const [dirPath, dNode] of direct.byPath) {
+    const pNode = parallel.byPath.get(dirPath);
+    assert.ok(pNode, `Missing directory ${dirPath}`);
+    assert.equal(pNode.complete, true);
+    assert.equal(pNode.directoryCount, dNode.directoryCount);
+    assert.equal(pNode.created, dNode.created);
+    assert.equal(pNode.error, dNode.error);
+    if (dirPath !== fixture && !dirPath.includes('beta')) {
+      assert.equal(pNode.logical, dNode.logical);
+      assert.equal(pNode.physical, dNode.physical);
+      assert.equal(pNode.ownLogical, dNode.ownLogical);
+      assert.equal(pNode.ownFileCount, dNode.ownFileCount);
+      assert.equal(pNode.fileCount, dNode.fileCount);
+      assert.equal(pNode.lastModified, dNode.lastModified);
+      assert.deepEqual(
+        [...pNode.extensions].sort((a, b) => a.extension.localeCompare(b.extension)),
+        [...dNode.extensions].sort((a, b) => a.extension.localeCompare(b.extension))
+      );
+    }
+  }
+
+  // Exact top-N largest files parity (sizes & extensions)
+  assert.equal(parallel.largest.length, direct.largest.length);
+  assert.deepEqual(
+    parallel.largest.map((f) => [f.logical, f.extension]),
+    direct.largest.map((f) => [f.logical, f.extension])
+  );
+
+  // Per-extension largest parity
+  for (const ext of ['gz', 'mp4', 'png', 'txt', 'json', '(no extension)']) {
+    const dExt = await directService.getLargest(direct.jobId, ext);
+    const pExt = await parallelService.getLargest(parallel.jobId, ext);
+    assert.deepEqual(
+      pExt.map((f) => [f.logical, f.extension]),
+      dExt.map((f) => [f.logical, f.extension]),
+      `Largest mismatch for extension ${ext}`
+    );
+  }
+});
+
+test('ParallelScanRunner reuses warm pool across cancel, restart, deletePaths, and scanSubtree', async (t) => {
+  const fixture = await makeParityFixture();
+  t.after(() => fs.promises.rm(fixture, { recursive: true, force: true }));
+
+  const service = new ScanService({ rootJail: fixture });
+  t.after(() => service.dispose());
+
+  // 1. Start and immediately cancel a scan, then immediately start a new scan on the same pool
+  let firstCompleted = false;
+  const firstStart = await service.startScan(fixture);
+  const trackFirst = (state) => {
+    if (state.jobId === firstStart.jobId && state.status === 'complete') firstCompleted = true;
+  };
+  service.on('scan:state', trackFirst);
+  await service.cancelScan(firstStart.jobId);
+  service.off('scan:state', trackFirst);
+
+  const second = await runServiceScan(service, fixture);
+  assert.equal(firstCompleted, false);
+  assert.equal(second.byPath.get(fixture).fileCount, 9);
+
+  // 2. Delete a file and verify active parallel scan's largest-by-extension is pruned
+  const mp4Path = path.join(fixture, 'alpha', 'nested', 'deep', 'video.mp4');
+  const del = await service.deletePaths([mp4Path]);
+  assert.equal(del.deleted.length, 1);
+  assert.equal((await service.getLargest(second.jobId, 'mp4')).length, 0);
+
+  // 3. Add a new file and refresh subtree via warm ParallelScanPool
+  const freshFile = path.join(fixture, 'alpha', 'nested', 'deep', 'rebuilt.mp4');
+  await fs.promises.writeFile(freshFile, Buffer.alloc(1024, 9));
+  const refreshed = await service.scanSubtree(path.join(fixture, 'alpha'));
+  assert.equal(refreshed.missing, false);
+  assert.equal(refreshed.nodes.length, 3);
+  assert.equal(refreshed.largest[0].name, 'rebuilt.mp4');
+  const mp4After = await service.getLargest(second.jobId, 'mp4');
+  assert.equal(mp4After.length, 1);
+  assert.equal(mp4After[0].logical, 1024);
+});
+
+test('createParallelScanSession handles missing root identically to createScanSession', async () => {
+  const missingPath = path.join(__dirname, '.definitely-does-not-exist-diskscope');
+  const runOne = (factory) => new Promise((resolve) => {
+    const records = [];
+    let completedLargest = null;
+    const session = factory({
+      jobId: 1,
+      rootPath: missingPath,
+      onBatch: (b) => records.push(...b.records),
+      onComplete: (m) => { completedLargest = m.largest; resolve({ records, completedLargest }); }
+    });
+    session.start();
+  });
+
+  const pool = new ParallelScanPool({ maxWorkers: 2 });
+  try {
+    const directRes = await runOne((opts) => createScanSession(opts));
+    const parallelRes = await runOne((opts) => createParallelScanSession({ pool, ...opts }));
+    assert.equal(parallelRes.records.length, 2);
+    assert.equal(parallelRes.records[0].op, 'add');
+    assert.equal(parallelRes.records[1].op, 'done');
+    assert.ok(parallelRes.records[1].node.error);
+    assert.equal(parallelRes.records[1].node.complete, true);
+    assert.deepEqual(parallelRes.completedLargest, directRes.completedLargest);
+  } finally {
+    pool.dispose();
+  }
 });

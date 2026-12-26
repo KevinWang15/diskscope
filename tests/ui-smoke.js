@@ -44,6 +44,8 @@ async function makeDeleteFixture() {
   await fs.promises.writeFile(path.join(dir, 'folderB', 'b1.log'), Buffer.alloc(2000, 2));
   await fs.promises.writeFile(path.join(dir, 'root1.txt'), Buffer.alloc(500, 3));
   await fs.promises.writeFile(path.join(dir, 'root2.txt'), Buffer.alloc(600, 4));
+  await fs.promises.writeFile(path.join(dir, 'staged-keep.txt'), Buffer.alloc(700, 5));
+  await fs.promises.writeFile(path.join(dir, 'staged-remove.txt'), Buffer.alloc(900, 6));
   return dir;
 }
 
@@ -111,7 +113,7 @@ async function run() {
     await delay(50);
     const canvasBounds = canvas.getBoundingClientRect();
     canvas.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: canvasBounds.left + canvasBounds.width * 0.2, clientY: canvasBounds.top + 50 }));
-    for (let attempt = 0; attempt < 300 && document.querySelector('.directory-row.selected')?.querySelector('.name-label').textContent !== childName; attempt += 1) await delay(50);
+    for (let attempt = 0; attempt < 300 && (!document.querySelector('#breadcrumb').textContent.includes(childName) || document.querySelector('.directory-row.selected')?.querySelector('.name-label').textContent !== childName); attempt += 1) await delay(50);
     const revealedRow = document.querySelector('.directory-row.selected');
     assert(revealedRow?.querySelector('.name-label').textContent === childName, 'The treemap did not select ' + childName);
     const revealedBounds = revealedRow.getBoundingClientRect();
@@ -137,10 +139,17 @@ async function run() {
       return gradient;
     };
     try {
-      document.querySelector('#refresh-button').click();
-      for (let attempt = 0; attempt < 300 && !document.querySelector('#refresh-button').disabled; attempt += 1) await delay(100);
-      assert(document.querySelector('#refresh-button').disabled, 'The rescan did not start');
-      for (let attempt = 0; attempt < 300 && document.querySelector('#refresh-button').disabled; attempt += 1) await delay(100);
+      let rescanStarted = false;
+      const refreshBtn = document.querySelector('#refresh-button');
+      const refreshObserver = new MutationObserver(() => {
+        if (refreshBtn.disabled) rescanStarted = true;
+      });
+      refreshObserver.observe(refreshBtn, { attributes: true, attributeFilter: ['disabled'] });
+      refreshBtn.click();
+      for (let attempt = 0; attempt < 300 && !rescanStarted; attempt += 1) await delay(20);
+      refreshObserver.disconnect();
+      assert(rescanStarted, 'The rescan did not start');
+      for (let attempt = 0; attempt < 300 && refreshBtn.disabled; attempt += 1) await delay(50);
       assert(document.querySelector('#status-text')?.textContent === 'Ready', 'The diagnostic rescan did not complete');
       for (let attempt = 0; attempt < 300 && (!document.querySelector('#treemap canvas') || !document.querySelector('.extension-row')); attempt += 1) await delay(100);
       assert(document.querySelector('#treemap canvas'), 'The treemap did not finish rebuilding after the rescan');
@@ -214,6 +223,15 @@ async function run() {
     assert(document.querySelector('#metric-logical').classList.contains('active'), 'Logical metric button did not activate');
     document.querySelector('#metric-allocated').click();
     assert(document.querySelector('#metric-allocated').classList.contains('active'), 'Allocated metric button did not activate');
+
+    // Verify directories under root are strictly sorted descending by size after scan completes
+    const rootChildrenPct = [...document.querySelectorAll('.directory-row:not(.root-row):not(.file-row)')].map((r) => {
+      const pctText = r.children[2]?.textContent || '0%';
+      return Number.parseFloat(pctText);
+    });
+    for (let i = 1; i < rootChildrenPct.length; i += 1) {
+      assert(rootChildrenPct[i - 1] >= rootChildrenPct[i] - 0.1, 'Root directories are not strictly sorted descending: ' + JSON.stringify(rootChildrenPct));
+    }
 
     // Verify table header right-click column chooser + Modified/Created columns
     const dirHeader = document.querySelector('#directory-header');
@@ -291,25 +309,75 @@ async function run() {
     assert(document.querySelector('#delete-modal').classList.contains('hidden'), 'Delete modal did not close after confirmation');
 
     // Economical refresh updated stats and DOM without full rescan
-    assert(document.querySelector('#scan-stats').textContent.includes('2 files · 2 folders'), 'Economical delete refresh did not update stats accurately: ' + document.querySelector('#scan-stats').textContent);
+    assert(document.querySelector('#scan-stats').textContent.includes('4 files · 2 folders'), 'Economical delete refresh did not update stats accurately: ' + document.querySelector('#scan-stats').textContent);
     const remainingNames = [...document.querySelectorAll('.directory-row .name-label')].map((el) => el.textContent);
     assert(!remainingNames.includes('folderB') && !remainingNames.includes('root1.txt'), 'Deleted items still appear in All Files: ' + remainingNames.join(', '));
 
+    // Test Deletion Staging Queue: stage 2 files, remove 1 from staging, then delete all staged permanently
+    findRowByName('staged-keep.txt', true).click();
+    findRowByName('staged-remove.txt', true).dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }));
+    findRowByName('staged-remove.txt', true).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 220, clientY: 260 }));
+    const stageMenuBtn = [...document.querySelectorAll('#context-menu button')].find((b) => b.textContent.includes('Stage 2 items for deletion'));
+    assert(stageMenuBtn, 'Stage 2 items for deletion context menu option missing');
+    stageMenuBtn.click();
+
+    assert(document.querySelector('#staging-button').classList.contains('has-staged'), 'Staging toolbar button did not highlight with staged items');
+    assert(document.querySelector('#staging-count-badge').textContent === '2', 'Staging badge did not show 2');
+    assert(document.querySelectorAll('.directory-row.is-staged').length === 2, 'Staged rows did not show visual staged highlight');
+
+    // Open staging modal, unstage staged-keep.txt, then delete remaining staged-remove.txt
+    document.querySelector('#staging-button').click();
+    assert(!document.querySelector('#staging-modal').classList.contains('hidden'), 'Deletion staging modal did not open');
+    assert(document.querySelectorAll('.staging-item').length === 2, 'Staging modal did not list both staged items');
+    const keepRemoveBtn = [...document.querySelectorAll('.staging-item')].find((el) => el.textContent.includes('staged-keep.txt'))?.querySelector('[data-staging-remove]');
+    assert(keepRemoveBtn, 'Remove from staging button missing for staged-keep.txt');
+    keepRemoveBtn.click();
+    assert(document.querySelectorAll('.staging-item').length === 1, 'Unstaging item did not remove it from staging modal');
+    assert(document.querySelector('#staging-count-badge').textContent === '1', 'Staging badge did not decrement to 1');
+
+    // Delete all staged permanently via inline confirmation
+    document.querySelector('#staging-delete-trigger-btn').click();
+    assert(!document.querySelector('#staging-confirm-banner').classList.contains('hidden'), 'Inline staging delete confirmation banner did not appear');
+    document.querySelector('#staging-confirm-delete-btn').click();
+    for (let attempt = 0; attempt < 200 && !document.querySelector('#staging-modal').classList.contains('hidden'); attempt += 1) await delay(50);
+    assert(document.querySelector('#staging-modal').classList.contains('hidden'), 'Staging modal did not close after batch delete');
+    assert(!document.querySelector('#staging-button').classList.contains('has-staged'), 'Staging button did not reset after deleting all staged items');
+    assert(document.querySelector('#scan-stats').textContent.includes('3 files · 2 folders'), 'Economical staged delete did not update stats accurately: ' + document.querySelector('#scan-stats').textContent);
+    const afterStagedNames = [...document.querySelectorAll('.directory-row .name-label')].map((el) => el.textContent);
+    assert(afterStagedNames.includes('staged-keep.txt') && !afterStagedNames.includes('staged-remove.txt'), 'Staged delete removed wrong items: ' + afterStagedNames.join(', '));
+
     document.querySelector('#path-input').value = ${JSON.stringify(replacementDirectory)};
     document.querySelector('#scan-button').click();
-    for (let attempt = 0; attempt < 300 && document.querySelector('#stop-button').disabled; attempt += 1) await delay(50);
+    for (let attempt = 0; attempt < 300 && document.querySelector('#stop-button').disabled; attempt += 1) await delay(20);
     assert(!document.querySelector('#stop-button').disabled, 'The replacement scan did not start');
     for (let attempt = 0; attempt < 300 && !document.querySelector('.extension-row'); attempt += 1) await delay(20);
     const queuedRow = document.querySelector('.extension-row');
+    const dirHeaderBtn = document.querySelector('#directory-header button');
     assert(queuedRow, 'No extension appeared during the replacement scan');
+
+    // Verify live directory row stability while hovering during an active scan
+    const liveDirRows = [...document.querySelectorAll('.directory-row')];
+    const hoveredDirRow = liveDirRows[Math.min(1, liveDirRows.length - 1)];
+    if (hoveredDirRow) {
+      const beforeTop = hoveredDirRow.style.top;
+      hoveredDirRow.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 120, clientY: 160, pointerType: 'mouse' }));
+      await delay(280);
+      assert(hoveredDirRow.isConnected, 'Hovered directory row was destroyed during live scan');
+      assert(
+        hoveredDirRow.style.top === beforeTop,
+        'Hovered directory row jumped while user was interacting during live scan: key=' + hoveredDirRow.dataset.key + ' before=' + beforeTop + ' after=' + hoveredDirRow.style.top + ' status=' + document.querySelector('#status-text')?.textContent + ' count=' + document.querySelectorAll('.directory-row').length
+      );
+    }
+
     queuedRow.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerType: 'mouse' }));
     assert(document.querySelector('.extension-row.pending'), 'Pointer-down did not queue the filter before a rerender');
     assert(document.querySelector('#extension-detail').textContent.includes('when the scan finishes'), 'The queued filter explanation is missing');
     assert(document.querySelector('#all-files-label').textContent === 'All Files', 'A queued filter changed the directory tab before completion');
     assert(document.querySelector('#largest-files-label').textContent === 'Largest Files', 'A queued filter changed the largest-files tab before completion');
-    assert(!queuedRow.isConnected, 'The queued render did not replace the original row');
+    assert(queuedRow.isConnected, 'Rerendering during scan should reuse the existing row element instead of replacing it');
+    assert(dirHeaderBtn.isConnected, 'Rerendering during scan should not replace table header buttons');
     queuedRow.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 }));
-    assert(document.querySelector('.extension-row.selected'), 'A delayed click on the replaced row changed the selection');
+    assert(document.querySelector('.extension-row.selected'), 'A delayed click on the row after pointer-down toggled the queued selection off');
     document.querySelector('#stop-button').click();
     for (let attempt = 0; attempt < 300 && document.querySelector('#status-text')?.textContent !== 'Stopped'; attempt += 1) await delay(50);
     assert(document.querySelector('#status-text')?.textContent === 'Stopped', 'Cancellation did not stop the replacement scan');
@@ -321,7 +389,7 @@ async function run() {
     for (let attempt = 0; attempt < 100 && !/^dsk1_[A-Za-z0-9_-]{43}$/.test(document.querySelector('#client-key-value')?.textContent || ''); attempt += 1) await delay(50);
     const clientPin = document.querySelector('#client-key-value').textContent;
     assert(/^dsk1_[A-Za-z0-9_-]{43}$/.test(clientPin), 'Connect modal did not generate a valid Client Key: ' + clientPin);
-    return { scan: 'complete', directoryRows, extensionRows, largestRows, zoom: 'passed', escape: 'passed', reveal: 'passed', breadcrumb: 'passed', highlight: 'passed', columns: 'passed', filesAfterDirs: 'passed', multiSelectDelete: 'passed', cancellation: 'passed', clientPin };
+    return { scan: 'complete', directoryRows, extensionRows, largestRows, zoom: 'passed', escape: 'passed', reveal: 'passed', breadcrumb: 'passed', highlight: 'passed', columns: 'passed', filesAfterDirs: 'passed', multiSelectDelete: 'passed', stagingQueue: 'passed', liveStability: 'passed', cancellation: 'passed', clientPin };
   })()`;
   const evaluation = await call('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
   if (evaluation.exceptionDetails) {
@@ -330,9 +398,12 @@ async function run() {
   }
   const localResult = evaluation.result.value;
 
-  // Verify permanent deletions really happened on disk, then mutate folderA and test subtree Refresh over mTLS
-  if (fs.existsSync(path.join(deleteFixture, 'folderB')) || fs.existsSync(path.join(deleteFixture, 'root1.txt'))) {
+  // Verify permanent deletions really happened on disk (and unstaged file was preserved!), then mutate folderA and test subtree Refresh over mTLS
+  if (fs.existsSync(path.join(deleteFixture, 'folderB')) || fs.existsSync(path.join(deleteFixture, 'root1.txt')) || fs.existsSync(path.join(deleteFixture, 'staged-remove.txt'))) {
     throw new Error('Deleted paths still exist on disk after confirmed direct removal');
+  }
+  if (!fs.existsSync(path.join(deleteFixture, 'staged-keep.txt'))) {
+    throw new Error('Unstaged file was erroneously deleted from disk');
   }
   await fs.promises.writeFile(path.join(deleteFixture, 'folderA', 'added-after-scan.dat'), Buffer.alloc(4096, 8));
 
@@ -361,7 +432,7 @@ async function run() {
       assert(!document.querySelector('#remote-status-badge').classList.contains('hidden'), 'Remote mTLS status badge did not appear');
       assert(document.querySelector('#status-text')?.textContent === 'Ready', 'Remote scan did not complete');
       assert(document.querySelector('#treemap canvas'), 'Remote scan did not draw treemap');
-      assert(document.querySelector('#scan-stats').textContent.includes('3 files · 2 folders'), 'Initial remote fixture stats unexpected: ' + document.querySelector('#scan-stats').textContent);
+      assert(document.querySelector('#scan-stats').textContent.includes('4 files · 2 folders'), 'Initial remote fixture stats unexpected: ' + document.querySelector('#scan-stats').textContent);
       return true;
     })()`;
     const r1 = await call('Runtime.evaluate', { expression: remoteConnectExpr, awaitPromise: true, returnByValue: true });
@@ -379,12 +450,19 @@ async function run() {
 
       const folderARow = [...document.querySelectorAll('.directory-row')].find((r) => !r.classList.contains('file-row') && r.querySelector('.name-label')?.textContent === 'folderA');
       assert(folderARow, 'folderA row not found in remote tree');
-      folderARow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 200, clientY: 220 }));
+      // Expand folderA explicitly before refreshing so we also verify expanded state is preserved across Refresh folder
+      const folderAToggle = folderARow.querySelector('[data-toggle]');
+      if (folderAToggle?.getAttribute('aria-label')?.startsWith('Expand')) {
+        folderAToggle.click();
+        await delay(100);
+      }
+      const liveFolderA = [...document.querySelectorAll('.directory-row')].find((r) => !r.classList.contains('file-row') && r.querySelector('.name-label')?.textContent === 'folderA');
+      liveFolderA.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 200, clientY: 220 }));
       const refreshBtn = [...document.querySelectorAll('#context-menu button')].find((b) => b.textContent.trim() === 'Refresh folder');
       assert(refreshBtn, 'Refresh folder action missing from directory context menu');
       refreshBtn.click();
-      for (let attempt = 0; attempt < 200 && !document.querySelector('#scan-stats').textContent.includes('4 files · 2 folders'); attempt += 1) await delay(50);
-      assert(document.querySelector('#scan-stats').textContent.includes('4 files · 2 folders'), 'Subtree refresh did not update remote stats: ' + document.querySelector('#scan-stats').textContent);
+      for (let attempt = 0; attempt < 200 && !document.querySelector('#scan-stats').textContent.includes('5 files · 2 folders'); attempt += 1) await delay(50);
+      assert(document.querySelector('#scan-stats').textContent.includes('5 files · 2 folders'), 'Subtree refresh did not update remote stats: ' + document.querySelector('#scan-stats').textContent);
       for (let attempt = 0; attempt < 100 && ![...document.querySelectorAll('.directory-row.file-row .name-label')].some((el) => el.textContent === 'remote-refreshed.bin'); attempt += 1) await delay(50);
       assert([...document.querySelectorAll('.directory-row.file-row .name-label')].some((el) => el.textContent === 'remote-refreshed.bin'), 'Refreshed subtree file did not appear in All Files');
 

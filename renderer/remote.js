@@ -80,7 +80,10 @@
         state.remoteConnect.clientPin = prepared.clientPin;
         $('#client-key-value').textContent = prepared.clientPin;
         renderConnectCommands();
-        if (regenerate) ctx.showToast('Generated a fresh ephemeral client keypair', 1800);
+        if (regenerate) {
+          ctx.showToast('Generated a fresh ephemeral client keypair', 1800);
+          if ($('#connect-bundle-input').value.trim()) inspectBundleInput();
+        }
       } catch (error) {
         $('#client-key-value').textContent = 'Failed to generate key';
         ctx.showToast(error.message, 4000);
@@ -121,16 +124,30 @@
       if (res.ok) {
         const info = res.preview;
         const addr = `${F.formatHostPort(info.hosts[0], info.port)}${info.hosts.length > 1 ? ` (+${info.hosts.length - 1} more)` : ''}`;
-        preview.className = 'bundle-preview valid';
-        preview.innerHTML = `
-          ${F.iconSvg('shield-check')}
-          <div class="bundle-preview-copy">
-            <strong>${F.escapeHtml(info.hostname)} (${F.escapeHtml(info.platform)}) · ${F.escapeHtml(addr)}</strong>
-            <span>Server SHA-256: ${F.escapeHtml(info.fingerprintHex.slice(0, 35))}…${info.rootJail ? ` · Root: ${F.escapeHtml(info.rootJail)}` : ''}</span>
-          </div>
-        `;
-        state.remoteConnect.bundleValid = true;
-        $('#connect-submit-btn').disabled = state.remoteConnect.connecting;
+        if (info.clientKeyMismatch) {
+          const shortPin = (pin) => (pin && pin.length > 16 ? `${pin.slice(0, 16)}…` : (pin || 'unknown'));
+          preview.className = 'bundle-preview invalid';
+          preview.innerHTML = `
+            ${F.iconSvg('shield-alert')}
+            <div class="bundle-preview-copy">
+              <strong>Client Key mismatch — ${F.escapeHtml(info.hostname)} (${F.escapeHtml(addr)})</strong>
+              <span>This bundle expects ${F.escapeHtml(shortPin(info.expectedClientPin))}, but this window is using ${F.escapeHtml(shortPin(info.activeClientPin))}. Restart diskscope-agent with the Client Key currently shown in Step 2.</span>
+            </div>
+          `;
+          state.remoteConnect.bundleValid = false;
+          $('#connect-submit-btn').disabled = true;
+        } else {
+          preview.className = 'bundle-preview valid';
+          preview.innerHTML = `
+            ${F.iconSvg('shield-check')}
+            <div class="bundle-preview-copy">
+              <strong>${F.escapeHtml(info.hostname)} (${F.escapeHtml(info.platform)}) · ${F.escapeHtml(addr)}</strong>
+              <span>Server SHA-256: ${F.escapeHtml(info.fingerprintHex.slice(0, 35))}…${info.rootJail ? ` · Root: ${F.escapeHtml(info.rootJail)}` : ''}</span>
+            </div>
+          `;
+          state.remoteConnect.bundleValid = true;
+          $('#connect-submit-btn').disabled = state.remoteConnect.connecting;
+        }
       } else {
         preview.className = 'bundle-preview invalid';
         preview.innerHTML = `
