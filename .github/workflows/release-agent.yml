@@ -19,7 +19,7 @@ jobs:
             asset: diskscope-agent-linux-x64
           - os: ubuntu-24.04-arm
             asset: diskscope-agent-linux-arm64
-          - os: macos-14
+          - os: macos-latest
             asset: diskscope-agent-darwin-arm64
           - os: macos-15-intel
             asset: diskscope-agent-darwin-x64
