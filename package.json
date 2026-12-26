@@ -1,6 +1,6 @@
 {
   "name": "diskscope",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "A fast, cross-platform disk space analyzer with linked directory, extension, and treemap views.",
   "main": "main.js",

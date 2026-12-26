@@ -21,7 +21,7 @@ jobs:
             asset: diskscope-agent-linux-arm64
           - os: macos-14
             asset: diskscope-agent-darwin-arm64
-          - os: macos-13
+          - os: macos-15-intel
             asset: diskscope-agent-darwin-x64
           - os: windows-latest
             asset: diskscope-agent-win32-x64.exe
