@@ -3,6 +3,7 @@
 const path = require('node:path');
 const fs = require('node:fs');
 const { spawn, spawnSync } = require('node:child_process');
+const { RemoteAgentServer } = require('../src/remote/server');
 
 const appDirectory = path.join(__dirname, '..');
 const packagedExecutable = process.env.DISKSCOPE_TEST_EXE;
@@ -243,17 +244,76 @@ async function run() {
     assert(document.querySelector('#status-text')?.textContent === 'Stopped', 'Cancellation did not stop the replacement scan');
     assert(!document.querySelector('.extension-row.pending'), 'Cancellation left a queued filter active');
     assert(document.querySelector('#all-files-label').textContent === 'All Files', 'Cancellation did not restore the directory tab');
-    return { scan: 'complete', directoryRows, extensionRows, largestRows, zoom: 'passed', escape: 'passed', reveal: 'passed', breadcrumb: 'passed', highlight: 'passed', options: 'passed', cancellation: 'passed' };
+
+    // Open Connect modal and read the generated Client Key so Node can spin up a real mTLS agent.
+    document.querySelector('#connect-button').click();
+    for (let attempt = 0; attempt < 100 && !/^dsk1_[A-Za-z0-9_-]{43}$/.test(document.querySelector('#client-key-value')?.textContent || ''); attempt += 1) await delay(50);
+    const clientPin = document.querySelector('#client-key-value').textContent;
+    assert(/^dsk1_[A-Za-z0-9_-]{43}$/.test(clientPin), 'Connect modal did not generate a valid Client Key: ' + clientPin);
+    return { scan: 'complete', directoryRows, extensionRows, largestRows, zoom: 'passed', escape: 'passed', reveal: 'passed', breadcrumb: 'passed', highlight: 'passed', options: 'passed', cancellation: 'passed', clientPin };
   })()`;
   const evaluation = await call('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
-  socket.send(JSON.stringify({ id: nextId++, method: 'Browser.close', params: {} }));
-  await delay(400);
-  socket.close();
   if (evaluation.exceptionDetails) {
     if (consoleMessages.length) console.error('Browser console:\n' + consoleMessages.join('\n'));
     throw new Error(evaluation.exceptionDetails.exception?.description || evaluation.exceptionDetails.text);
   }
-  return evaluation.result.value;
+  const localResult = evaluation.result.value;
+
+  // Spin up a real TLS 1.3 mTLS RemoteAgentServer and test full Electron <-> Agent remote mode.
+  const agent = new RemoteAgentServer({
+    clientPin: localResult.clientPin,
+    bind: '127.0.0.1',
+    port: 0,
+    rootJail: appDirectory
+  });
+  let remoteResult;
+  try {
+    const info = await agent.start();
+    const remoteExpression = `(async () => {
+      const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const assert = (condition, message) => { if (!condition) throw new Error(message); };
+      const input = document.querySelector('#connect-bundle-input');
+      input.value = ${JSON.stringify(info.bundle)};
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      for (let attempt = 0; attempt < 100 && document.querySelector('#connect-submit-btn').disabled; attempt += 1) await delay(50);
+      assert(document.querySelector('#bundle-preview.valid'), 'Valid connection bundle preview did not appear');
+      assert(!document.querySelector('#connect-submit-btn').disabled, 'Connect via mTLS button stayed disabled');
+      document.querySelector('#connect-submit-btn').click();
+      for (let attempt = 0; attempt < 300 && (!document.querySelector('#connect-button.is-remote') || document.querySelector('#status-text')?.textContent !== 'Ready' || document.querySelectorAll('.directory-row').length <= 1); attempt += 1) await delay(100);
+      assert(document.querySelector('#connect-button.is-remote'), 'UI did not switch to remote connected state');
+      assert(!document.querySelector('#remote-status-badge').classList.contains('hidden'), 'Remote mTLS status badge did not appear');
+      assert(document.querySelector('#status-text')?.textContent === 'Ready', 'Remote scan did not complete');
+      assert(document.querySelector('#treemap canvas'), 'Remote scan did not draw treemap');
+
+      document.querySelector('#open-button').click();
+      for (let attempt = 0; attempt < 100 && !document.querySelector('.browse-item'); attempt += 1) await delay(50);
+      assert(!document.querySelector('#remote-browse-modal').classList.contains('hidden'), 'Remote folder browser did not open');
+      const remoteFolderNames = [...document.querySelectorAll('.browse-item')].map((el) => el.textContent.trim());
+      assert(remoteFolderNames.includes('renderer') && remoteFolderNames.includes('src'), 'Remote folder browser missing expected directories: ' + remoteFolderNames.join(', '));
+      document.querySelector('#remote-browse-close').click();
+
+      document.querySelector('#connect-button').click();
+      assert(!document.querySelector('#connection-popover').classList.contains('hidden'), 'Remote connection popover did not open');
+      document.querySelector('[data-conn-action="disconnect"]').click();
+      for (let attempt = 0; attempt < 200 && document.querySelector('#connect-button.is-remote'); attempt += 1) await delay(50);
+      assert(!document.querySelector('#connect-button.is-remote'), 'Disconnect did not return UI to local mode');
+      return { remoteMtls: 'passed', remoteBrowse: 'passed', remoteDisconnect: 'passed' };
+    })()`;
+    const remoteEval = await call('Runtime.evaluate', { expression: remoteExpression, awaitPromise: true, returnByValue: true });
+    if (remoteEval.exceptionDetails) {
+      if (consoleMessages.length) console.error('Browser console:\n' + consoleMessages.join('\n'));
+      throw new Error(remoteEval.exceptionDetails.exception?.description || remoteEval.exceptionDetails.text);
+    }
+    remoteResult = remoteEval.result.value;
+  } finally {
+    await agent.close();
+  }
+
+  socket.send(JSON.stringify({ id: nextId++, method: 'Browser.close', params: {} }));
+  await delay(400);
+  socket.close();
+  delete localResult.clientPin;
+  return { ...localResult, ...remoteResult };
 }
 
 (async () => {

@@ -3,14 +3,11 @@
 const { app, BrowserWindow, ipcMain, dialog, shell, clipboard } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
-const os = require('node:os');
-const { Worker } = require('node:worker_threads');
-const { NodeFileSystem } = require('./filesystem');
+const { validTarget } = require('./src/core/filesystem');
+const { SessionManager } = require('./src/desktop/session-manager');
 
-const filesystem = new NodeFileSystem();
-const scans = new Map();
-let nextJobId = 1;
 let mainWindow = null;
+let sessionManager = null;
 let screenshotPath = null;
 let screenshotCaptured = false;
 
@@ -24,13 +21,6 @@ function readScreenshotArgument(argv) {
 const screenshotArgument = readScreenshotArgument(process.argv);
 if (screenshotArgument) screenshotPath = path.resolve(screenshotArgument);
 
-function validTarget(target) {
-  if (typeof target !== 'string' || !target.trim() || target.includes('\0') || target.length > 32767) {
-    throw new Error('A valid filesystem path is required.');
-  }
-  return path.resolve(target);
-}
-
 function send(window, channel, payload) {
   if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) {
     window.webContents.send(channel, payload);
@@ -38,7 +28,7 @@ function send(window, channel, payload) {
 }
 
 async function chooseDirectory(current) {
-  if (!mainWindow) return null;
+  if (!mainWindow || sessionManager?.isRemote()) return null;
   const options = {
     title: 'Select a folder to analyze',
     buttonLabel: 'Analyze folder',
@@ -47,95 +37,6 @@ async function chooseDirectory(current) {
   if (current && typeof current === 'string') options.defaultPath = current;
   const result = await dialog.showOpenDialog(mainWindow, options);
   return result.canceled ? null : result.filePaths[0] || null;
-}
-
-function stopWorker(jobId, terminate = false) {
-  const scan = scans.get(jobId);
-  if (!scan) return;
-  scan.cancelled = true;
-  for (const request of scan.pendingLargest.values()) {
-    clearTimeout(request.timer);
-    request.resolve([]);
-  }
-  scan.pendingLargest.clear();
-  scan.worker.postMessage({ type: 'cancel', jobId });
-  if (terminate) scan.worker.terminate();
-  else {
-    const timer = setTimeout(() => scan.worker.terminate(), 500);
-    timer.unref();
-  }
-  scans.delete(jobId);
-}
-
-function getLargestFiles(jobId, extension) {
-  const scan = scans.get(jobId);
-  if (!scan || !scan.complete || typeof extension !== 'string') return Promise.resolve([]);
-  const requestId = scan.nextLargestRequestId++;
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      scan.pendingLargest.delete(requestId);
-      reject(new Error('The largest-files request timed out.'));
-    }, 10000);
-    timer.unref();
-    scan.pendingLargest.set(requestId, { resolve, reject, timer });
-    scan.worker.postMessage({ type: 'largest', jobId, requestId, extension });
-  });
-}
-
-async function startScan(event, target, options = {}) {
-  const window = BrowserWindow.fromWebContents(event.sender);
-  if (!window) throw new Error('The requesting window no longer exists.');
-  let directory = validTarget(target);
-  const stat = await filesystem.stat(directory);
-  if (!stat.isDirectory()) throw new Error('Select a directory, not an individual file.');
-  directory = await filesystem.realpath(directory);
-
-  for (const jobId of scans.keys()) stopWorker(jobId, true);
-  const jobId = nextJobId++;
-  const worker = new Worker(path.join(__dirname, 'scanner-worker.js'), {
-    workerData: {
-      jobId,
-      rootPath: directory,
-      directoryConcurrency: Math.max(1, Math.min(32, options.directoryConcurrency || 16)),
-      statConcurrency: Math.max(4, Math.min(128, options.statConcurrency || 64)),
-      largestLimit: 100
-    }
-  });
-  const scan = { worker, window, directory, cancelled: false, complete: false, pendingLargest: new Map(), nextLargestRequestId: 1 };
-  scans.set(jobId, scan);
-
-  worker.on('message', (message) => {
-    if (message.jobId !== jobId || !scans.has(jobId)) return;
-    if (message.type === 'largest') {
-      const request = scan.pendingLargest.get(message.requestId);
-      if (!request) return;
-      clearTimeout(request.timer);
-      scan.pendingLargest.delete(message.requestId);
-      request.resolve(message.largest);
-    } else if (message.type === 'batch') send(window, 'scan:batch', message);
-    else if (message.type === 'complete') {
-      scan.complete = true;
-      send(window, 'scan:state', { jobId, status: 'complete', directory, largest: message.largest });
-    } else if (message.type === 'cancelled') {
-      send(window, 'scan:state', { jobId, status: 'cancelled', directory });
-      stopWorker(jobId, true);
-    } else if (message.type === 'fatal') {
-      send(window, 'scan:state', { jobId, status: 'error', directory, error: message.error });
-      stopWorker(jobId, true);
-    }
-  });
-  worker.on('error', (error) => {
-    if (!scans.has(jobId)) return;
-    send(window, 'scan:state', { jobId, status: 'error', directory, error: error.message });
-    scans.delete(jobId);
-  });
-  worker.on('exit', (code) => {
-    if (scans.has(jobId) && code !== 0) {
-      send(window, 'scan:state', { jobId, status: 'error', directory, error: `The scan worker stopped with code ${code}.` });
-      scans.delete(jobId);
-    }
-  });
-  return { jobId, directory };
 }
 
 function lowerScreenshotWindowOnWindows(window) {
@@ -154,7 +55,7 @@ async function captureScreenshot() {
   if (screenshotCaptured || !mainWindow || mainWindow.isDestroyed()) return;
   screenshotCaptured = true;
   try {
-    for (const jobId of scans.keys()) stopWorker(jobId, true);
+    sessionManager?.stopAllScans(true);
     const image = await mainWindow.webContents.capturePage();
     if (image.isEmpty()) throw new Error('Electron returned an empty image.');
     const png = image.toPNG();
@@ -206,24 +107,45 @@ function createWindow() {
     if (url !== mainWindow.webContents.getURL()) event.preventDefault();
   });
   mainWindow.on('closed', () => {
-    for (const jobId of scans.keys()) stopWorker(jobId, true);
+    sessionManager?.stopAllScans(true);
     mainWindow = null;
   });
 }
 
 app.whenReady().then(() => {
-  ipcMain.handle('dialog:choose-directory', (_event, current) => chooseDirectory(current));
-  ipcMain.handle('scan:start', startScan);
-  ipcMain.handle('scan:cancel', (_event, jobId) => {
-    stopWorker(jobId);
-    return true;
+  sessionManager = new SessionManager({
+    defaultDirectory: app.isPackaged ? path.dirname(app.getPath('exe')) : app.getAppPath(),
+    version: app.getVersion(),
+    screenshotMode: Boolean(screenshotPath),
+    getMemoryUsage: () => app.getAppMetrics().reduce((sum, metric) => sum + (metric.memory.workingSetSize || 0), 0) * 1024
   });
-  ipcMain.handle('scan:largest', (_event, jobId, extension) => getLargestFiles(jobId, extension));
+
+  sessionManager.on('scan:batch', (payload) => send(mainWindow, 'scan:batch', payload));
+  sessionManager.on('scan:state', (payload) => send(mainWindow, 'scan:state', payload));
+  sessionManager.on('connection:state', (payload) => send(mainWindow, 'connection:state', payload));
+
+  ipcMain.handle('dialog:choose-directory', (_event, current) => chooseDirectory(current));
+  ipcMain.handle('fs:list-directory', (_event, directory) => sessionManager.listDirectory(directory));
+  ipcMain.handle('scan:start', (_event, target, options) => sessionManager.startScan(target, options));
+  ipcMain.handle('scan:cancel', (_event, jobId) => sessionManager.cancelScan(jobId));
+  ipcMain.handle('scan:largest', (_event, jobId, extension) => sessionManager.getLargest(jobId, extension));
+  ipcMain.handle('app:initial-state', () => sessionManager.getInitialState());
+  ipcMain.handle('app:metrics', () => sessionManager.getMetrics());
+
+  ipcMain.handle('remote:prepare', (_event, regenerate) => sessionManager.prepareRemoteConnect(Boolean(regenerate)));
+  ipcMain.handle('remote:inspect-bundle', (_event, bundle) => sessionManager.inspectBundle(bundle));
+  ipcMain.handle('remote:connect', (_event, bundle) => sessionManager.connectRemote(bundle));
+  ipcMain.handle('remote:disconnect', () => sessionManager.disconnectRemote());
+
   ipcMain.handle('file:reveal', async (_event, target) => {
+    if (sessionManager.isRemote()) throw new Error('Reveal in file manager is only available in Local mode.');
     shell.showItemInFolder(validTarget(target));
     return true;
   });
-  ipcMain.handle('file:open', async (_event, target) => shell.openPath(validTarget(target)));
+  ipcMain.handle('file:open', async (_event, target) => {
+    if (sessionManager.isRemote()) throw new Error('Opening items is only available in Local mode.');
+    return shell.openPath(validTarget(target));
+  });
   ipcMain.handle('clipboard:write', (_event, text) => {
     clipboard.writeText(String(text || ''));
     return true;
@@ -234,22 +156,10 @@ app.whenReady().then(() => {
       type: 'info',
       title: 'About DiskScope',
       message: `DiskScope ${app.getVersion()}`,
-      detail: 'A fast, cross-platform disk space analyzer.\n\nBuilt with Electron, Treebox, and Lucide.\nNo scan data leaves this computer.',
+      detail: 'A fast, cross-platform disk space analyzer with optional TLS 1.3 mTLS client-server mode.\n\nBuilt with Electron, Treebox, and Lucide.',
       buttons: ['OK']
     });
   });
-  ipcMain.handle('app:initial-state', async () => ({
-    directory: app.isPackaged ? path.dirname(app.getPath('exe')) : app.getAppPath(),
-    home: filesystem.home(),
-    roots: await filesystem.roots(),
-    platform: process.platform,
-    cpus: Math.min(32, os.cpus().length),
-    version: app.getVersion(),
-    screenshotMode: Boolean(screenshotPath)
-  }));
-  ipcMain.handle('app:metrics', () => ({
-    memory: app.getAppMetrics().reduce((sum, metric) => sum + (metric.memory.workingSetSize || 0), 0) * 1024
-  }));
 
   if (process.argv.includes('--screenshot') && !process.argv[process.argv.indexOf('--screenshot') + 1]) {
     console.error('The --screenshot option requires an output PNG path.');
@@ -267,7 +177,7 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', () => {
-  for (const jobId of scans.keys()) stopWorker(jobId, true);
+  sessionManager?.dispose();
 });
 
 ipcMain.on('screenshot:ready', () => {

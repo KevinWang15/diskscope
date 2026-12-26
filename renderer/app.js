@@ -19,7 +19,39 @@
   };
   const METRIC = () => state.settings.logical ? 'logical' : 'physical';
 
+  const RELEASE_BASE = 'https://github.com/KevinWang15/diskscope/releases/latest/download';
+  const AGENT_COMMANDS = {
+    'linux-x64': {
+      download: `curl -fsSL ${RELEASE_BASE}/diskscope-agent-linux-x64 -o diskscope-agent && chmod +x diskscope-agent`,
+      run: (pin) => `./diskscope-agent --client ${pin}`
+    },
+    'linux-arm64': {
+      download: `curl -fsSL ${RELEASE_BASE}/diskscope-agent-linux-arm64 -o diskscope-agent && chmod +x diskscope-agent`,
+      run: (pin) => `./diskscope-agent --client ${pin}`
+    },
+    'darwin-arm64': {
+      download: `curl -fsSL ${RELEASE_BASE}/diskscope-agent-darwin-arm64 -o diskscope-agent && chmod +x diskscope-agent`,
+      run: (pin) => `./diskscope-agent --client ${pin}`
+    },
+    'darwin-x64': {
+      download: `curl -fsSL ${RELEASE_BASE}/diskscope-agent-darwin-x64 -o diskscope-agent && chmod +x diskscope-agent`,
+      run: (pin) => `./diskscope-agent --client ${pin}`
+    },
+    'win32-x64': {
+      download: `irm ${RELEASE_BASE}/diskscope-agent-win32-x64.exe -OutFile diskscope-agent.exe`,
+      run: (pin) => `.\\diskscope-agent.exe --client ${pin}`
+    },
+    node: {
+      download: 'git clone https://github.com/KevinWang15/diskscope.git && cd diskscope',
+      run: (pin) => `node src/agent/cli.js --client ${pin}`
+    }
+  };
+
   const state = {
+    mode: 'local',
+    connection: { mode: 'local' },
+    remoteConnect: { osTab: 'linux-x64', clientPin: '', bundleValid: false, connecting: false, inspectSeq: 0 },
+    remoteBrowse: { currentDir: '', parentDir: null, selectedPath: '', entries: [] },
     jobId: null,
     scanning: false,
     scanStartedAt: 0,
@@ -288,6 +320,10 @@
 
   function selectedNode() {
     return state.nodes.get(state.selectedId) || null;
+  }
+
+  function isRemote() {
+    return state.mode === 'remote';
   }
 
   function showToast(message, duration = 3600) {
@@ -659,7 +695,7 @@
             <span>${formatNumber(nodeFileCount(node))} files · ${formatNumber(nodeDirectoryCount(node))} folders${node.error ? ` · ${escapeHtml(node.error)}` : ''}</span>
           </div>
           <div class="detail-actions">
-            <button type="button" class="detail-action-btn" data-detail-action="reveal" title="Reveal in file manager"><i data-lucide="folder-search"></i></button>
+            ${isRemote() ? '' : '<button type="button" class="detail-action-btn" data-detail-action="reveal" title="Reveal in file manager"><i data-lucide="folder-search"></i></button>'}
             <button type="button" class="detail-action-btn" data-detail-action="copy" title="Copy path"><i data-lucide="copy"></i></button>
           </div>
         `;
@@ -1202,6 +1238,11 @@
       }
       updateToolbarControls();
     } else if (type === 'open' && payload) {
+      if (isRemote()) {
+        const node = state.nodes.get(payload.nodeId);
+        if (node) copyPath(node.path, 'Remote path');
+        return;
+      }
       const node = state.nodes.get(payload.nodeId);
       if (node) window.diskScope.open(node.path).then((error) => { if (error) showToast(error); }).catch((error) => showToast(error.message));
     }
@@ -1244,6 +1285,9 @@
     $('#extension-rows').innerHTML = '';
     $('#extension-bar').innerHTML = '';
     $('#largest-rows').innerHTML = '';
+    $('#directory-scroll').scrollTop = 0;
+    $('#extension-scroll').scrollTop = 0;
+    $('#largest-scroll').scrollTop = 0;
     $('#breadcrumb').textContent = state.directory;
     $('#hover-detail').textContent = '';
     $('#selection-path').textContent = '';
@@ -1254,7 +1298,7 @@
   }
 
   function rememberRecent(directory) {
-    if (!directory) return;
+    if (!directory || isRemote()) return;
     state.recents = [directory, ...state.recents.filter((entry) => entry !== directory)].slice(0, 6);
     saveStorage(STORAGE_RECENTS_KEY, state.recents);
   }
@@ -1357,13 +1401,267 @@
     const root = state.nodes.get(state.rootId);
     $('#root-summary').textContent = root ? `${formatBytes(nodeSize(root))} in ${formatNumber(nodeFileCount(root))} files` : '';
     $('#scan-overlay-text').textContent = `${formatNumber(progress.totalDirectories)} folders · ${formatNumber(progress.totalFiles)} files scanned`;
+    updateScopeBadge(state.activeTreeNodeId);
   }
 
   async function chooseDirectory() {
+    if (isRemote()) {
+      openRemoteBrowseModal(state.directory);
+      return;
+    }
     try {
       const directory = await window.diskScope.chooseDirectory(state.directory);
       if (directory) startScan(directory);
     } catch (error) { showToast(error.message); }
+  }
+
+  function applyConnectionUi() {
+    const remote = isRemote();
+    const btn = $('#connect-button');
+    const label = $('#connect-button-label');
+    btn.classList.toggle('is-remote', remote);
+    const icon = btn.querySelector('svg, i');
+    if (icon) icon.remove();
+    btn.insertAdjacentHTML('afterbegin', `<i data-lucide="${remote ? 'server' : 'plug'}"></i>`);
+    label.textContent = remote ? (state.connection.hostname || state.connection.host || 'Remote') : 'Connect';
+    btn.title = remote
+      ? `Connected to ${state.connection.hostname || state.connection.host} (${state.connection.host}:${state.connection.port}) via TLS 1.3 mTLS`
+      : 'Connect to a remote machine over TLS 1.3 mTLS (Ctrl+Shift+C)';
+
+    const locField = $('.location-field');
+    locField.classList.toggle('is-remote', remote);
+    const rootsBtn = $('#roots-button');
+    rootsBtn.innerHTML = `<i data-lucide="${remote ? 'server' : 'hard-drive'}"></i><i data-lucide="chevron-down" class="chevron-mini"></i>`;
+
+    const badge = $('#remote-status-badge');
+    if (remote) {
+      badge.textContent = `Remote · ${state.connection.hostname || state.connection.host} · TLS 1.3 mTLS`;
+      badge.classList.remove('hidden');
+      document.title = `DiskScope — ${state.connection.hostname || state.connection.host} (Remote)`;
+    } else {
+      badge.textContent = '';
+      badge.classList.add('hidden');
+      document.title = 'DiskScope';
+    }
+    $('#memory-usage').title = remote ? 'Remote agent process memory' : 'DiskScope application memory';
+    refreshIcons();
+  }
+
+  async function applyBackendSession(initial, connection) {
+    clearScanData();
+    state.mode = connection?.mode === 'remote' ? 'remote' : 'local';
+    state.connection = connection || { mode: 'local' };
+    state.directory = initial.directory || '';
+    state.home = initial.home || '';
+    state.roots = Array.isArray(initial.roots) ? initial.roots : [];
+    $('#path-input').value = state.directory;
+    $('#path-input').title = `${initial.hostname || ''} · ${initial.platform} · ${initial.cpus} logical processors`;
+    applyConnectionUi();
+    updateSelectionDetail();
+    updateMemory();
+    if (state.directory) await startScan(state.directory);
+  }
+
+  function renderConnectCommands() {
+    const spec = AGENT_COMMANDS[state.remoteConnect.osTab] || AGENT_COMMANDS['linux-x64'];
+    const pin = state.remoteConnect.clientPin || '<client-key>';
+    $('#agent-download-cmd').textContent = spec.download;
+    $('#agent-run-cmd').textContent = spec.run(pin);
+    document.querySelectorAll('[data-os-tab]').forEach((tab) => {
+      tab.classList.toggle('active', tab.dataset.osTab === state.remoteConnect.osTab);
+    });
+  }
+
+  async function refreshClientKey(regenerate = false) {
+    $('#client-key-value').textContent = 'Generating…';
+    try {
+      const prepared = await window.diskScope.prepareRemoteConnect(regenerate);
+      state.remoteConnect.clientPin = prepared.clientPin;
+      $('#client-key-value').textContent = prepared.clientPin;
+      renderConnectCommands();
+      if (regenerate) showToast('Generated a fresh ephemeral client keypair', 1800);
+    } catch (error) {
+      $('#client-key-value').textContent = 'Failed to generate key';
+      showToast(error.message, 4000);
+    }
+  }
+
+  async function openConnectModal() {
+    closeAllPopovers();
+    $('#connect-status-msg').textContent = '';
+    $('#connect-status-msg').className = 'connect-status-msg';
+    $('#connect-bundle-input').value = '';
+    $('#bundle-preview').classList.add('hidden');
+    state.remoteConnect.bundleValid = false;
+    state.remoteConnect.connecting = false;
+    $('#connect-submit-btn').disabled = true;
+    $('#connect-modal').classList.remove('hidden');
+    refreshIcons();
+    await refreshClientKey(false);
+  }
+
+  function closeConnectModal() {
+    $('#connect-modal').classList.add('hidden');
+  }
+
+  async function inspectConnectBundleInput() {
+    const raw = $('#connect-bundle-input').value.trim();
+    const preview = $('#bundle-preview');
+    const seq = ++state.remoteConnect.inspectSeq;
+    $('#connect-status-msg').textContent = '';
+    $('#connect-status-msg').className = 'connect-status-msg';
+    if (!raw) {
+      preview.classList.add('hidden');
+      state.remoteConnect.bundleValid = false;
+      $('#connect-submit-btn').disabled = true;
+      return;
+    }
+    const res = await window.diskScope.inspectBundle(raw);
+    if (seq !== state.remoteConnect.inspectSeq) return;
+    if (res.ok) {
+      const info = res.preview;
+      const addr = `${info.hosts[0]}:${info.port}${info.hosts.length > 1 ? ` (+${info.hosts.length - 1} more)` : ''}`;
+      preview.className = 'bundle-preview valid';
+      preview.innerHTML = `
+        <i data-lucide="shield-check"></i>
+        <div class="bundle-preview-copy">
+          <strong>${escapeHtml(info.hostname)} (${escapeHtml(info.platform)}) · ${escapeHtml(addr)}</strong>
+          <span>Server SHA-256: ${escapeHtml(info.fingerprintHex.slice(0, 35))}…${info.rootJail ? ` · Root: ${escapeHtml(info.rootJail)}` : ''}</span>
+        </div>
+      `;
+      state.remoteConnect.bundleValid = true;
+      $('#connect-submit-btn').disabled = state.remoteConnect.connecting;
+    } else {
+      preview.className = 'bundle-preview invalid';
+      preview.innerHTML = `
+        <i data-lucide="circle-alert"></i>
+        <div class="bundle-preview-copy">
+          <strong>Invalid connection bundle</strong>
+          <span>${escapeHtml(res.error || 'Check that the full dsconn1:... string was pasted.')}</span>
+        </div>
+      `;
+      state.remoteConnect.bundleValid = false;
+      $('#connect-submit-btn').disabled = true;
+    }
+    preview.classList.remove('hidden');
+    refreshIcons();
+  }
+
+  async function submitRemoteConnect() {
+    if (state.remoteConnect.connecting || !state.remoteConnect.bundleValid) return;
+    const raw = $('#connect-bundle-input').value.trim();
+    state.remoteConnect.connecting = true;
+    $('#connect-submit-btn').disabled = true;
+    $('#connect-status-msg').textContent = 'Establishing TLS 1.3 mTLS handshake…';
+    $('#connect-status-msg').className = 'connect-status-msg';
+    try {
+      const { initialState, connection } = await window.diskScope.connectRemote(raw);
+      closeConnectModal();
+      showToast(`Connected to ${connection.hostname || connection.host} via ${connection.protocol}`, 2800);
+      await applyBackendSession(initialState, connection);
+    } catch (error) {
+      const message = String(error.message || error).replace(/^Error invoking remote method '[^']+': Error: /, '');
+      $('#connect-status-msg').textContent = message;
+      $('#connect-status-msg').className = 'connect-status-msg error';
+    } finally {
+      state.remoteConnect.connecting = false;
+      $('#connect-submit-btn').disabled = !state.remoteConnect.bundleValid;
+    }
+  }
+
+  async function disconnectRemoteHost() {
+    closeAllPopovers();
+    try {
+      const { initialState, connection } = await window.diskScope.disconnectRemote();
+      showToast('Disconnected — switched back to Local machine', 2200);
+      await applyBackendSession(initialState, connection);
+    } catch (error) {
+      showToast(error.message, 4000);
+    }
+  }
+
+  function toggleConnectionPopover() {
+    if (!isRemote()) {
+      openConnectModal();
+      return;
+    }
+    const popover = $('#connection-popover');
+    const opening = popover.classList.contains('hidden');
+    closeAllPopovers();
+    if (!opening) return;
+    const c = state.connection;
+    popover.innerHTML = `
+      <div class="option-heading">
+        <span>Remote mTLS Connection</span>
+        <span class="remote-status-badge">Connected</span>
+      </div>
+      <dl class="conn-meta-grid">
+        <dt>Host</dt><dd title="${escapeHtml(c.hostname || '')}">${escapeHtml(c.hostname || '—')} (${escapeHtml(c.platform || '?')})</dd>
+        <dt>Endpoint</dt><dd>${escapeHtml(c.host || '')}:${escapeHtml(String(c.port || ''))}</dd>
+        <dt>Transport</dt><dd>${escapeHtml(c.protocol || 'TLSv1.3')} · ${escapeHtml(c.cipher || 'mTLS')}</dd>
+        <dt>Server FP</dt><dd title="${escapeHtml(c.serverFingerprintHex || '')}">${escapeHtml((c.serverFingerprintHex || '').slice(0, 29))}…</dd>
+        <dt>Client Key</dt><dd title="${escapeHtml(c.clientPin || '')}">${escapeHtml(c.clientPin || '')}</dd>
+        ${c.rootJail ? `<dt>Root Scope</dt><dd title="${escapeHtml(c.rootJail)}">${escapeHtml(c.rootJail)}</dd>` : ''}
+      </dl>
+      <div class="conn-popover-actions">
+        <button type="button" class="secondary-button compact-btn" data-conn-action="switch"><i data-lucide="plug"></i> Switch Host</button>
+        <button type="button" class="secondary-button compact-btn danger-outline" data-conn-action="disconnect"><i data-lucide="unplug"></i> Disconnect</button>
+      </div>
+    `;
+    popover.classList.remove('hidden');
+    $('#connect-button').setAttribute('aria-expanded', 'true');
+    popover.querySelector('[data-conn-action="switch"]').addEventListener('click', () => openConnectModal());
+    popover.querySelector('[data-conn-action="disconnect"]').addEventListener('click', () => disconnectRemoteHost());
+    refreshIcons();
+  }
+
+  async function loadRemoteBrowseDirectory(target) {
+    $('#remote-browse-error').textContent = '';
+    $('#remote-browse-list').innerHTML = '<div class="empty-list">Loading remote folders…</div>';
+    try {
+      const result = await window.diskScope.listDirectory(target);
+      state.remoteBrowse.currentDir = result.directory;
+      state.remoteBrowse.parentDir = result.parent;
+      state.remoteBrowse.selectedPath = result.directory;
+      state.remoteBrowse.entries = result.entries || [];
+      $('#remote-browse-path').value = result.directory;
+      $('#remote-browse-up').disabled = !result.parent;
+      renderRemoteBrowseList();
+    } catch (error) {
+      const message = String(error.message || error).replace(/^Error invoking remote method '[^']+': Error: /, '');
+      $('#remote-browse-error').textContent = message;
+      $('#remote-browse-list').innerHTML = `<div class="empty-list">${escapeHtml(message)}</div>`;
+    }
+  }
+
+  function renderRemoteBrowseList() {
+    const list = $('#remote-browse-list');
+    const entries = state.remoteBrowse.entries;
+    if (!entries.length) {
+      list.innerHTML = '<div class="empty-list">No subdirectories in this folder. Click “Analyze Folder” to scan it.</div>';
+      return;
+    }
+    list.innerHTML = entries.map((entry) => {
+      const selected = state.remoteBrowse.selectedPath === entry.path;
+      return `<button type="button" class="browse-item${selected ? ' selected' : ''}" data-browse-path="${escapeHtml(entry.path)}" role="option" aria-selected="${selected}" title="${escapeHtml(entry.path)}"><i data-lucide="folder"></i><span>${escapeHtml(entry.name)}</span></button>`;
+    }).join('');
+    refreshIcons();
+  }
+
+  function openRemoteBrowseModal(startDir) {
+    closeAllPopovers();
+    $('#remote-browse-host').textContent = `${state.connection.hostname || state.connection.host} (${state.connection.host}:${state.connection.port})`;
+    const rootsContainer = $('#remote-browse-roots');
+    rootsContainer.innerHTML = state.roots.map((root) => (
+      `<button type="button" class="browse-root-pill" data-browse-root="${escapeHtml(root.path)}"><i data-lucide="${root.path === state.home ? 'home' : 'hard-drive'}"></i><span>${escapeHtml(root.name)}</span></button>`
+    )).join('');
+    $('#remote-browse-modal').classList.remove('hidden');
+    refreshIcons();
+    loadRemoteBrowseDirectory(startDir || state.directory || state.home);
+  }
+
+  function closeRemoteBrowseModal() {
+    $('#remote-browse-modal').classList.add('hidden');
   }
 
   function parentDirectory() {
@@ -1455,6 +1753,9 @@
     return {
       file: [
         { label: 'Open folder…', icon: 'folder-open', shortcut: 'Ctrl+O', action: chooseDirectory },
+        { label: isRemote() ? 'Switch remote host…' : 'Connect to remote machine…', icon: 'plug', shortcut: 'Ctrl+Shift+C', action: openConnectModal },
+        ...(isRemote() ? [{ label: 'Disconnect remote host', icon: 'unplug', action: disconnectRemoteHost }] : []),
+        { divider: true },
         { label: 'Rescan current folder', icon: 'refresh-cw', shortcut: 'F5', action: () => startScan() },
         { label: 'Stop scan', icon: 'square', shortcut: 'Ctrl+.', disabled: !state.scanning, action: cancelScan },
         { divider: true },
@@ -1463,8 +1764,8 @@
       edit: [
         { label: 'Select scan root', icon: 'folder-root', disabled: state.rootId === null, action: () => state.rootId !== null && selectDirectory(state.rootId) },
         { label: 'Copy selected path', icon: 'copy', shortcut: 'Ctrl+C', disabled: !selectedNode(), action: () => copyPath(selectedNode()?.path) },
-        { label: 'Reveal selection in file manager', icon: 'folder-search', disabled: !selectedNode(), action: revealSelected },
-        { label: 'Open selected folder', icon: 'external-link', disabled: !selectedNode(), action: openSelected },
+        { label: 'Reveal selection in file manager', icon: 'folder-search', disabled: isRemote() || !selectedNode(), action: revealSelected },
+        { label: 'Open selected folder', icon: 'external-link', disabled: isRemote() || !selectedNode(), action: openSelected },
         { divider: true },
         { label: 'Clear extension filter', icon: 'eraser', disabled: !(state.highlightExtension || state.pendingExtension), action: clearHighlight }
       ],
@@ -1553,11 +1854,17 @@
     $('#treemap-settings-button').setAttribute('aria-expanded', 'false');
   }
 
+  function closeConnectionPopover() {
+    $('#connection-popover').classList.add('hidden');
+    $('#connect-button').setAttribute('aria-expanded', 'false');
+  }
+
   function closeAllPopovers() {
     closeMenus();
     closeContextMenu();
     closeRootsPopover();
     closeOptionsPopover();
+    closeConnectionPopover();
   }
 
   function openMenu(button) {
@@ -1632,7 +1939,7 @@
         sections.push(`<button type="button" role="menuitem" data-root-path="${escapeHtml(root.path)}"><i data-lucide="${icon}"></i><span class="root-item-copy"><span class="root-item-name">${escapeHtml(root.name)}</span><span class="root-item-path">${escapeHtml(root.path)}</span></span></button>`);
       }
     }
-    const recentList = state.recents.filter((entry) => !state.roots.some((root) => root.path === entry));
+    const recentList = isRemote() ? [] : state.recents.filter((entry) => !state.roots.some((root) => root.path === entry));
     if (recentList.length) {
       if (sections.length) sections.push('<div class="roots-divider"></div>');
       sections.push('<div class="roots-heading">Recent Folders</div>');
@@ -1772,6 +2079,74 @@
       event.stopPropagation();
       toggleOptions();
     });
+    $('#connect-button').addEventListener('click', (event) => {
+      event.stopPropagation();
+      toggleConnectionPopover();
+    });
+    $('#connect-modal-close').addEventListener('click', closeConnectModal);
+    $('#connect-cancel-btn').addEventListener('click', closeConnectModal);
+    $('#connect-modal').addEventListener('click', (event) => {
+      if (event.target === $('#connect-modal')) closeConnectModal();
+    });
+    document.querySelectorAll('[data-os-tab]').forEach((tab) => tab.addEventListener('click', () => {
+      state.remoteConnect.osTab = tab.dataset.osTab;
+      renderConnectCommands();
+    }));
+    $('#regen-key-btn').addEventListener('click', () => refreshClientKey(true));
+    $('#copy-download-btn').addEventListener('click', () => copyPath($('#agent-download-cmd').textContent, 'Download command'));
+    $('#copy-key-btn').addEventListener('click', () => copyPath(state.remoteConnect.clientPin, 'Client Key'));
+    $('#copy-run-btn').addEventListener('click', () => copyPath($('#agent-run-cmd').textContent, 'Run command'));
+    $('#connect-bundle-input').addEventListener('input', inspectConnectBundleInput);
+    $('#connect-bundle-input').addEventListener('keydown', (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+        event.preventDefault();
+        submitRemoteConnect();
+      }
+      event.stopPropagation();
+    });
+    $('#connect-submit-btn').addEventListener('click', submitRemoteConnect);
+
+    // Remote folder browser modal
+    $('#remote-browse-close').addEventListener('click', closeRemoteBrowseModal);
+    $('#remote-browse-cancel').addEventListener('click', closeRemoteBrowseModal);
+    $('#remote-browse-modal').addEventListener('click', (event) => {
+      if (event.target === $('#remote-browse-modal')) closeRemoteBrowseModal();
+    });
+    $('#remote-browse-roots').addEventListener('click', (event) => {
+      const btn = event.target.closest('[data-browse-root]');
+      if (btn) loadRemoteBrowseDirectory(btn.dataset.browseRoot);
+    });
+    $('#remote-browse-up').addEventListener('click', () => {
+      if (state.remoteBrowse.parentDir) loadRemoteBrowseDirectory(state.remoteBrowse.parentDir);
+    });
+    $('#remote-browse-go').addEventListener('click', () => {
+      const target = $('#remote-browse-path').value.trim();
+      if (target) loadRemoteBrowseDirectory(target);
+    });
+    $('#remote-browse-path').addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        const target = event.target.value.trim();
+        if (target) loadRemoteBrowseDirectory(target);
+      }
+      event.stopPropagation();
+    });
+    $('#remote-browse-list').addEventListener('click', (event) => {
+      const btn = event.target.closest('[data-browse-path]');
+      if (!btn) return;
+      state.remoteBrowse.selectedPath = btn.dataset.browsePath;
+      renderRemoteBrowseList();
+    });
+    $('#remote-browse-list').addEventListener('dblclick', (event) => {
+      const btn = event.target.closest('[data-browse-path]');
+      if (btn) loadRemoteBrowseDirectory(btn.dataset.browsePath);
+    });
+    $('#remote-browse-select').addEventListener('click', () => {
+      const target = state.remoteBrowse.selectedPath || state.remoteBrowse.currentDir || $('#remote-browse-path').value.trim();
+      if (!target) return;
+      closeRemoteBrowseModal();
+      startScan(target);
+    });
     $('#reset-options-button').addEventListener('click', resetSettings);
     $('#clear-selection').addEventListener('click', clearHighlight);
     $('#selection-path').addEventListener('click', () => copyPath($('#selection-path').textContent));
@@ -1904,8 +2279,8 @@
       }
       menuItems.push(
         { divider: true },
-        { label: 'Reveal in file manager', icon: 'folder-search', action: () => window.diskScope.reveal(node.path).catch((e) => showToast(e.message)) },
-        { label: 'Open folder', icon: 'external-link', action: () => window.diskScope.open(node.path).then((e) => { if (e) showToast(e); }) },
+        { label: 'Reveal in file manager', icon: 'folder-search', disabled: isRemote(), action: () => window.diskScope.reveal(node.path).catch((e) => showToast(e.message)) },
+        { label: 'Open folder', icon: 'external-link', disabled: isRemote(), action: () => window.diskScope.open(node.path).then((e) => { if (e) showToast(e); }) },
         { label: 'Copy full path', icon: 'copy', shortcut: 'Ctrl+C', action: () => copyPath(node.path) }
       );
       showContextMenu(event.clientX, event.clientY, menuItems);
@@ -1959,7 +2334,9 @@
     });
     $('#largest-rows').addEventListener('dblclick', (event) => {
       const row = event.target.closest('[data-path]');
-      if (row) window.diskScope.open(row.dataset.path).then((error) => { if (error) showToast(error); });
+      if (!row) return;
+      if (isRemote()) copyPath(row.dataset.path, 'Remote path');
+      else window.diskScope.open(row.dataset.path).then((error) => { if (error) showToast(error); });
     });
     $('#largest-rows').addEventListener('contextmenu', (event) => {
       const row = event.target.closest('[data-path]');
@@ -1975,8 +2352,8 @@
       const filename = filePath.slice(separator + 1);
       showContextMenu(event.clientX, event.clientY, [
         { heading: filename },
-        { label: 'Open file', icon: 'external-link', action: () => window.diskScope.open(filePath).then((e) => { if (e) showToast(e); }) },
-        { label: 'Reveal in file manager', icon: 'folder-search', action: () => window.diskScope.reveal(filePath).catch((e) => showToast(e.message)) },
+        { label: 'Open file', icon: 'external-link', disabled: isRemote(), action: () => window.diskScope.open(filePath).then((e) => { if (e) showToast(e); }) },
+        { label: 'Reveal in file manager', icon: 'folder-search', disabled: isRemote(), action: () => window.diskScope.reveal(filePath).catch((e) => showToast(e.message)) },
         { divider: true },
         { label: 'Locate parent folder', icon: 'folder-tree', disabled: parentId === undefined, action: () => { switchTab('all'); if (parentId !== undefined) selectDirectory(parentId); } },
         { label: `Filter by ${displayExtension(ext)}`, icon: 'filter', action: () => selectExtension(ext, false) },
@@ -2035,8 +2412,8 @@
           { label: active ? 'Clear extension filter' : `Filter by ${displayExtension(item.extension)}`, icon: active ? 'eraser' : 'filter', action: () => selectExtension(item.extension, true) },
           { label: 'Zoom out', icon: 'zoom-out', disabled: !state.canZoomOut, action: () => state.treebox?.zoomOut() },
           { divider: true },
-          { label: 'Reveal folder in file manager', icon: 'folder-search', action: () => window.diskScope.reveal(node.path).catch((e) => showToast(e.message)) },
-          { label: 'Open folder', icon: 'external-link', action: () => window.diskScope.open(node.path).then((e) => { if (e) showToast(e); }) },
+          { label: 'Reveal folder in file manager', icon: 'folder-search', disabled: isRemote(), action: () => window.diskScope.reveal(node.path).catch((e) => showToast(e.message)) },
+          { label: 'Open folder', icon: 'external-link', disabled: isRemote(), action: () => window.diskScope.open(node.path).then((e) => { if (e) showToast(e); }) },
           { label: 'Copy folder path', icon: 'copy', action: () => copyPath(node.path) }
         ]);
       } else {
@@ -2046,8 +2423,8 @@
           { label: 'Zoom out', icon: 'zoom-out', disabled: !state.canZoomOut, action: () => state.treebox?.zoomOut() },
           { label: 'Scan folder as root', icon: 'scan-search', disabled: node.id === state.rootId, action: () => startScan(node.path) },
           { divider: true },
-          { label: 'Reveal in file manager', icon: 'folder-search', action: () => window.diskScope.reveal(node.path).catch((e) => showToast(e.message)) },
-          { label: 'Open folder', icon: 'external-link', action: () => window.diskScope.open(node.path).then((e) => { if (e) showToast(e); }) },
+          { label: 'Reveal in file manager', icon: 'folder-search', disabled: isRemote(), action: () => window.diskScope.reveal(node.path).catch((e) => showToast(e.message)) },
+          { label: 'Open folder', icon: 'external-link', disabled: isRemote(), action: () => window.diskScope.open(node.path).then((e) => { if (e) showToast(e); }) },
           { label: 'Copy full path', icon: 'copy', action: () => copyPath(node.path) }
         ]);
       }
@@ -2124,10 +2501,16 @@
       if (!event.target.closest('#context-menu')) closeContextMenu();
       if (!event.target.closest('#roots-popover') && !event.target.closest('#roots-button')) closeRootsPopover();
       if (!event.target.closest('#treemap-options') && !event.target.closest('#treemap-settings-button')) closeOptionsPopover();
+      if (!event.target.closest('#connection-popover') && !event.target.closest('#connect-button')) closeConnectionPopover();
     });
 
     // Global keyboard shortcuts
     document.addEventListener('keydown', (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'c') {
+        event.preventDefault();
+        openConnectModal();
+        return;
+      }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'o') { event.preventDefault(); chooseDirectory(); return; }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
         event.preventDefault();
@@ -2139,6 +2522,16 @@
       if (event.ctrlKey && event.key === '.') { event.preventDefault(); cancelScan(); return; }
       if (event.altKey && event.key === 'ArrowUp') { event.preventDefault(); parentDirectory(); return; }
       if (event.key === 'Escape') {
+        if (!$('#connect-modal').classList.contains('hidden')) {
+          closeConnectModal();
+          event.preventDefault();
+          return;
+        }
+        if (!$('#remote-browse-modal').classList.contains('hidden')) {
+          closeRemoteBrowseModal();
+          event.preventDefault();
+          return;
+        }
         if (!$('#shortcuts-modal').classList.contains('hidden')) {
           closeShortcutsModal();
           event.preventDefault();
@@ -2146,6 +2539,7 @@
         }
         const anyPopoverOpen = !$('#menu-popover').classList.contains('hidden')
           || !$('#treemap-options').classList.contains('hidden')
+          || !$('#connection-popover').classList.contains('hidden')
           || !$('#context-menu').classList.contains('hidden')
           || !$('#roots-popover').classList.contains('hidden');
         if (anyPopoverOpen) {
@@ -2248,15 +2642,27 @@
     bindEvents();
     window.diskScope.onScanBatch(applyBatch);
     window.diskScope.onScanState(onScanState);
+    window.diskScope.onConnectionState(async (event) => {
+      if (event.status === 'disconnected') {
+        state.scanning = false;
+        $('#stop-button').disabled = true;
+        $('#refresh-button').disabled = false;
+        $('#scan-overlay').classList.add('hidden');
+        state.mode = 'local';
+        state.connection = event.connection || { mode: 'local' };
+        applyConnectionUi();
+        setStatus('Disconnected', 'circle-alert', 'warn');
+        showToast(`${event.reason || 'Remote host disconnected.'} Switched back to Local mode.`, 5000);
+        try {
+          const initial = await window.diskScope.getInitialState();
+          await applyBackendSession(initial, initial.connection);
+        } catch {}
+      }
+    });
     try {
       const initial = await window.diskScope.getInitialState();
-      state.directory = initial.directory;
-      state.home = initial.home || '';
-      state.roots = Array.isArray(initial.roots) ? initial.roots : [];
       state.screenshotMode = initial.screenshotMode;
-      $('#path-input').value = initial.directory;
-      $('#path-input').title = `${initial.platform} · ${initial.cpus} logical processors`;
-      await startScan(initial.directory);
+      await applyBackendSession(initial, initial.connection);
       updateMemory();
       setInterval(updateMemory, 5000);
       animateScreenshot();

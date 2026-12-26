@@ -12,9 +12,14 @@ contextBridge.exposeInMainWorld('diskScope', {
   getInitialState: () => ipcRenderer.invoke('app:initial-state'),
   getMetrics: () => ipcRenderer.invoke('app:metrics'),
   chooseDirectory: (current) => ipcRenderer.invoke('dialog:choose-directory', current),
+  listDirectory: (directory) => ipcRenderer.invoke('fs:list-directory', directory),
   startScan: (directory, options) => ipcRenderer.invoke('scan:start', directory, options),
   cancelScan: (jobId) => ipcRenderer.invoke('scan:cancel', jobId),
   getLargest: (jobId, extension) => ipcRenderer.invoke('scan:largest', jobId, extension),
+  prepareRemoteConnect: (regenerate = false) => ipcRenderer.invoke('remote:prepare', regenerate),
+  inspectBundle: (bundle) => ipcRenderer.invoke('remote:inspect-bundle', bundle),
+  connectRemote: (bundle) => ipcRenderer.invoke('remote:connect', bundle),
+  disconnectRemote: () => ipcRenderer.invoke('remote:disconnect'),
   reveal: (target) => ipcRenderer.invoke('file:reveal', target),
   open: (target) => ipcRenderer.invoke('file:open', target),
   copyText: (text) => ipcRenderer.invoke('clipboard:write', text),
@@ -22,5 +27,6 @@ contextBridge.exposeInMainWorld('diskScope', {
   notifyScreenshotReady: () => ipcRenderer.send('screenshot:ready'),
   onScanBatch: (callback) => subscribe('scan:batch', callback),
   onScanState: (callback) => subscribe('scan:state', callback),
+  onConnectionState: (callback) => subscribe('connection:state', callback),
   onCommand: (callback) => subscribe('app:command', callback)
 });

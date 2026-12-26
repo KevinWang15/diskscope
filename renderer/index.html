@@ -51,8 +51,14 @@
             <button id="zoom-in-button" class="tool-button icon-only" title="Zoom treemap to selected directory (Enter)" aria-label="Zoom to selected directory"><i data-lucide="zoom-in"></i></button>
             <button id="treemap-settings-button" class="tool-button" title="Treemap display settings" aria-haspopup="true" aria-expanded="false"><i data-lucide="sliders-horizontal"></i><span>Treemap</span></button>
           </div>
+          <span class="toolbar-separator"></span>
+          <button id="connect-button" class="tool-button connect-btn" title="Connect to a remote machine over TLS 1.3 mTLS (Ctrl+Shift+C)" aria-haspopup="true" aria-expanded="false">
+            <i data-lucide="plug"></i><span id="connect-button-label">Connect</span>
+          </button>
         </div>
       </div>
+
+      <div id="connection-popover" class="options-popover connection-popover hidden" role="dialog" aria-label="Remote connection details"></div>
 
       <div id="treemap-options" class="options-popover hidden" role="dialog" aria-label="Treemap display settings">
         <div class="option-heading">
@@ -214,6 +220,7 @@
     <footer class="status-bar">
       <span id="status-icon" class="status-icon"><i data-lucide="check-circle-2"></i></span>
       <span id="status-text">Ready</span>
+      <span id="remote-status-badge" class="remote-status-badge hidden" title="Connected over pinned TLS 1.3 mTLS"></span>
       <span class="status-dot" aria-hidden="true">·</span>
       <span id="scan-stats"></span>
       <button id="selection-path" class="status-path" type="button" title="Click to copy selected path"></button>
@@ -223,6 +230,102 @@
   </div>
 
   <div id="context-menu" class="menu-popover context-menu hidden" role="menu"></div>
+
+  <div id="connect-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="connect-modal-title">
+    <div class="modal-card connect-modal-card">
+      <div class="modal-header">
+        <div class="modal-title-wrap">
+          <i data-lucide="shield-check"></i>
+          <div>
+            <h2 id="connect-modal-title">Connect to Remote Machine</h2>
+            <p class="modal-subtitle">Mutual TLS 1.3 · Your client private key never leaves this device</p>
+          </div>
+        </div>
+        <button id="connect-modal-close" class="icon-close-btn" type="button" aria-label="Close connect dialog"><i data-lucide="x"></i></button>
+      </div>
+
+      <div class="connect-steps">
+        <section class="connect-step">
+          <div class="step-head">
+            <span class="step-num">1</span>
+            <div class="step-title">Get <code>diskscope-agent</code> on the remote machine</div>
+            <div class="os-tabs" role="tablist" aria-label="Remote operating system">
+              <button type="button" class="os-tab active" data-os-tab="linux-x64">Linux x64</button>
+              <button type="button" class="os-tab" data-os-tab="linux-arm64">Linux ARM</button>
+              <button type="button" class="os-tab" data-os-tab="darwin-arm64">macOS ARM</button>
+              <button type="button" class="os-tab" data-os-tab="darwin-x64">macOS Intel</button>
+              <button type="button" class="os-tab" data-os-tab="win32-x64">Windows</button>
+              <button type="button" class="os-tab" data-os-tab="node">Node.js</button>
+            </div>
+          </div>
+          <div class="code-box">
+            <pre><code id="agent-download-cmd"></code></pre>
+            <button id="copy-download-btn" class="code-copy-btn" type="button" title="Copy download command"><i data-lucide="copy"></i><span>Copy</span></button>
+          </div>
+        </section>
+
+        <section class="connect-step">
+          <div class="step-head">
+            <span class="step-num">2</span>
+            <div class="step-title">Run the agent with this session's Client Key</div>
+            <button id="regen-key-btn" class="step-mini-btn" type="button" title="Generate a fresh ephemeral client keypair"><i data-lucide="refresh-cw"></i> New Key</button>
+          </div>
+          <div class="client-key-bar">
+            <span class="key-label"><i data-lucide="key-round"></i> Client Key</span>
+            <code id="client-key-value" class="client-key-code">Generating…</code>
+            <button id="copy-key-btn" class="code-copy-btn" type="button" title="Copy Client Key"><i data-lucide="copy"></i><span>Copy</span></button>
+          </div>
+          <div class="code-box">
+            <pre><code id="agent-run-cmd"></code></pre>
+            <button id="copy-run-btn" class="code-copy-btn" type="button" title="Copy run command"><i data-lucide="copy"></i><span>Copy</span></button>
+          </div>
+          <p class="step-hint">Omit <code>--client</code> to enter the key interactively in the terminal. Optional flags: <code>--bind &lt;ip&gt;</code>, <code>--port &lt;n&gt;</code>, <code>--advertise &lt;host&gt;</code>, <code>--root &lt;dir&gt;</code>.</p>
+        </section>
+
+        <section class="connect-step">
+          <div class="step-head">
+            <span class="step-num">3</span>
+            <div class="step-title">Paste the Connection Bundle printed by the remote agent</div>
+          </div>
+          <textarea id="connect-bundle-input" class="bundle-textarea" rows="3" spellcheck="false" placeholder="Paste dsconn1:... bundle here"></textarea>
+          <div id="bundle-preview" class="bundle-preview hidden"></div>
+        </section>
+      </div>
+
+      <div class="modal-footer">
+        <span id="connect-status-msg" class="connect-status-msg"></span>
+        <button id="connect-cancel-btn" class="secondary-button" type="button">Cancel</button>
+        <button id="connect-submit-btn" class="primary-button modal-primary-btn" type="button" disabled><i data-lucide="lock"></i> <span>Connect via mTLS</span></button>
+      </div>
+    </div>
+  </div>
+
+  <div id="remote-browse-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="remote-browse-title">
+    <div class="modal-card remote-browse-card">
+      <div class="modal-header">
+        <div class="modal-title-wrap">
+          <i data-lucide="server"></i>
+          <div>
+            <h2 id="remote-browse-title">Choose Remote Folder</h2>
+            <p id="remote-browse-host" class="modal-subtitle"></p>
+          </div>
+        </div>
+        <button id="remote-browse-close" class="icon-close-btn" type="button" aria-label="Close remote folder browser"><i data-lucide="x"></i></button>
+      </div>
+      <div id="remote-browse-roots" class="browse-roots"></div>
+      <div class="browse-path-bar">
+        <button id="remote-browse-up" class="tool-button icon-only" type="button" title="Parent folder"><i data-lucide="arrow-up"></i></button>
+        <input id="remote-browse-path" type="text" spellcheck="false" aria-label="Remote folder path">
+        <button id="remote-browse-go" class="secondary-button compact-btn" type="button">Go</button>
+      </div>
+      <div id="remote-browse-list" class="browse-list" role="listbox" aria-label="Remote subdirectories"></div>
+      <div class="modal-footer">
+        <span id="remote-browse-error" class="connect-status-msg error"></span>
+        <button id="remote-browse-cancel" class="secondary-button" type="button">Cancel</button>
+        <button id="remote-browse-select" class="primary-button modal-primary-btn" type="button"><i data-lucide="folder-open"></i> <span>Analyze Folder</span></button>
+      </div>
+    </div>
+  </div>
 
   <div id="shortcuts-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
     <div class="modal-card">
@@ -237,6 +340,7 @@
         <div class="shortcut-section">
           <h3>Scanning &amp; Navigation</h3>
           <div class="shortcut-row"><span>Open folder</span><span class="keys"><kbd>Ctrl</kbd><kbd>O</kbd></span></div>
+          <div class="shortcut-row"><span>Connect to remote machine</span><span class="keys"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>C</kbd></span></div>
           <div class="shortcut-row"><span>Rescan current folder</span><span class="keys"><kbd>F5</kbd></span></div>
           <div class="shortcut-row"><span>Stop active scan</span><span class="keys"><kbd>Ctrl</kbd><kbd>.</kbd></span></div>
           <div class="shortcut-row"><span>Go to parent folder</span><span class="keys"><kbd>Alt</kbd><kbd>↑</kbd></span></div>

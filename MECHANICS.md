@@ -22,8 +22,8 @@ Resting Treebox blocks use 82%-opaque gradient fills, allowing a subtle view of 
 
 These are implementation decisions, not facts claimed about the original:
 
-- Filesystem access is behind the `FileSystem` interface. The production adapter uses Node's asynchronous filesystem APIs, with one replaceable `stat` implementation for size metadata and separate directory enumeration, roots, opening, and revealing operations.
-- Each scan runs in a worker thread. Directory reads and file metadata calls use independent concurrency limits (16 directory reads and 64 metadata calls) to saturate I/O without unbounded descriptors.
+- Filesystem access is behind the `FileSystem` interface in `src/core/filesystem.js` (re-exported at `filesystem.js`). Both local standalone mode and remote client-server mode execute through the unified `ScanService` (`src/core/scan-service.js`) and `createScanSession` (`src/core/scanner-engine.js`). Local desktop scans run inside a worker thread (`src/core/scanner-worker.js`), while the standalone remote agent (`src/agent/cli.js`) serves the same `ScanService` over pinned TLS 1.3 mTLS (`src/remote/`).
+- In client-server mode, neither private key ever leaves its host: the desktop UI shares only a 48-character SHA-256 Client Key (`dsk1_...`), and the remote agent returns a base64url connection bundle (`dsconn1:...`) containing only reachable host(s), port, hostname, and server certificate. Electron's main process owns all mTLS sockets and private keys so the renderer keeps `connect-src 'none'`.
 - Results are compact directory summaries, not one renderer object per file. Per-directory extension groups preserve treemap area without transferring an entire flat file list. Renderer updates are batched on a 60 ms worker interval and treemap reconstruction is separately throttled.
 - Cancelling marks a scan inactive and stops scheduling new work. Starting another scan cancels and terminates the previous worker. Stale job messages are ignored by job ID.
 - The treemap is limited to six displayed levels, following the observed default. All directory data remains available in the upper tree even when deeper hierarchy is not drawn.
