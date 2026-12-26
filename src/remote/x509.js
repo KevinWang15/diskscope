@@ -178,8 +178,8 @@ const OID_CLIENT_AUTH = '1.3.6.1.5.5.7.3.2';
 
 /**
  * Generates an ephemeral ECDSA P-256 keypair and self-signed X.509 v3 certificate.
- * Setting selfSignedTrustAnchor=true (used for server certs trusted directly as a CA
- * anchor) sets CA:TRUE + keyCertSign so OpenSSL/BoringSSL strict chain checks succeed.
+ * Server certificates (role === 'server') set CA:TRUE + keyCertSign so clients can
+ * pin and verify them directly as self-signed trust anchors in OpenSSL/BoringSSL.
  */
 function generateEphemeralIdentity(options = {}) {
   const commonName = options.commonName || 'DiskScope Peer';
@@ -246,7 +246,6 @@ function generateEphemeralIdentity(options = {}) {
   // Verify the generated certificate parses cleanly in Node's native X509Certificate.
   const x509 = new crypto.X509Certificate(certDer);
   const fingerprintBytes = sha256(certDer);
-  const spkiFingerprintBytes = sha256(spkiDer);
 
   return {
     role,
@@ -254,12 +253,9 @@ function generateEphemeralIdentity(options = {}) {
     keyPem,
     certPem,
     certDer,
-    spkiDer,
     x509,
     fingerprintBytes,
-    fingerprintBase64Url: fingerprintBytes.toString('base64url'),
     fingerprintHex: formatHexFingerprint(fingerprintBytes),
-    spkiFingerprintBase64Url: spkiFingerprintBytes.toString('base64url'),
     notBefore: notBefore.toISOString(),
     notAfter: notAfter.toISOString()
   };

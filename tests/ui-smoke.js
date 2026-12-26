@@ -36,7 +36,20 @@ async function getPage() {
   throw new Error('The Electron debugging page did not appear.');
 }
 
+async function makeDeleteFixture() {
+  const dir = await fs.promises.mkdtemp(path.join(__dirname, '.ui-delete-fixture-'));
+  await fs.promises.mkdir(path.join(dir, 'folderA'), { recursive: true });
+  await fs.promises.mkdir(path.join(dir, 'folderB'), { recursive: true });
+  await fs.promises.writeFile(path.join(dir, 'folderA', 'a1.txt'), Buffer.alloc(1000, 1));
+  await fs.promises.writeFile(path.join(dir, 'folderB', 'b1.log'), Buffer.alloc(2000, 2));
+  await fs.promises.writeFile(path.join(dir, 'root1.txt'), Buffer.alloc(500, 3));
+  await fs.promises.writeFile(path.join(dir, 'root2.txt'), Buffer.alloc(600, 4));
+  return dir;
+}
+
 async function run() {
+  const deleteFixture = await makeDeleteFixture();
+  try {
   await delay(1500);
   const page = await getPage();
   const socket = new WebSocket(page.webSocketDebuggerUrl);
@@ -98,19 +111,19 @@ async function run() {
     await delay(50);
     const canvasBounds = canvas.getBoundingClientRect();
     canvas.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: canvasBounds.left + canvasBounds.width * 0.2, clientY: canvasBounds.top + 50 }));
-    for (let attempt = 0; attempt < 300 && document.querySelector('.directory-row.selected')?.querySelector('.name-label').textContent !== 'node_modules'; attempt += 1) await delay(50);
+    for (let attempt = 0; attempt < 300 && document.querySelector('.directory-row.selected')?.querySelector('.name-label').textContent !== childName; attempt += 1) await delay(50);
     const revealedRow = document.querySelector('.directory-row.selected');
-    assert(revealedRow?.querySelector('.name-label').textContent === 'node_modules', 'The treemap did not select node_modules');
+    assert(revealedRow?.querySelector('.name-label').textContent === childName, 'The treemap did not select ' + childName);
     const revealedBounds = revealedRow.getBoundingClientRect();
     const treeBounds = treeScroll.getBoundingClientRect();
     assert(revealedBounds.top >= treeBounds.top - 1 && revealedBounds.bottom <= treeBounds.bottom + 1, 'The selected treemap directory was not revealed in the file tree');
     const breadcrumb = document.querySelector('#breadcrumb');
     assert(breadcrumb.querySelector('.breadcrumb-root'), 'The breadcrumb root control is missing');
     assert(!breadcrumb.textContent.includes('diskscope'), 'The breadcrumb still shows the scan-root name');
-    assert(breadcrumb.textContent.includes('node_modules'), 'The current directory is missing from the breadcrumb');
+    assert(breadcrumb.textContent.includes(childName), 'The current directory is missing from the breadcrumb');
     breadcrumb.querySelector('.breadcrumb-root').click();
-    for (let attempt = 0; attempt < 300 && breadcrumb.textContent.includes('node_modules'); attempt += 1) await delay(50);
-    assert(!breadcrumb.textContent.includes('node_modules'), 'The root breadcrumb control did not navigate');
+    for (let attempt = 0; attempt < 300 && breadcrumb.textContent.includes(childName); attempt += 1) await delay(50);
+    assert(!breadcrumb.textContent.includes(childName), 'The root breadcrumb control did not navigate');
 
     const gradientColors = [];
     const createLinearGradient = CanvasRenderingContext2D.prototype.createLinearGradient;
@@ -193,21 +206,38 @@ async function run() {
     assert(largestRows > 0, 'The largest-files view is empty');
     document.querySelector('#all-files-tab').click();
 
-    document.querySelector('#treemap-settings-button').click();
-    assert(!document.querySelector('#treemap-options').classList.contains('hidden'), 'Treemap options did not open');
-    document.querySelector('#show-labels').click();
-    document.querySelector('#show-labels').click();
-    document.querySelector('#rounded-tiles').click();
-    document.querySelector('#rounded-tiles').click();
-    document.querySelector('#skip-single-child').click();
-    document.querySelector('#skip-single-child').click();
-    document.querySelector('#treemap-settings-button').click();
+    // Verify treemap settings menu is completely gone
+    assert(!document.querySelector('#treemap-settings-button') && !document.querySelector('#treemap-options'), 'Treemap settings menu should have been removed');
 
+    // Verify metric toggle buttons still sync cleanly
     document.querySelector('#metric-logical').click();
-    assert(document.querySelector('#use-logical').checked, 'Logical metric toggle did not sync');
+    assert(document.querySelector('#metric-logical').classList.contains('active'), 'Logical metric button did not activate');
     document.querySelector('#metric-allocated').click();
-    assert(!document.querySelector('#use-logical').checked, 'Allocated metric toggle did not sync');
+    assert(document.querySelector('#metric-allocated').classList.contains('active'), 'Allocated metric button did not activate');
 
+    // Verify table header right-click column chooser + Modified/Created columns
+    const dirHeader = document.querySelector('#directory-header');
+    dirHeader.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 200, clientY: 160 }));
+    assert(!document.querySelector('#context-menu').classList.contains('hidden'), 'Column chooser menu did not open on header right-click');
+    const modBtn = [...document.querySelectorAll('#context-menu button')].find((b) => b.textContent.trim() === 'Modified');
+    assert(modBtn, 'Modified column option missing from column chooser');
+    modBtn.click();
+    assert(dirHeader.textContent.includes('Modified'), 'Modified column header did not appear');
+    assert(document.querySelector('.directory-row .time-col'), 'Modified timestamp cell did not render');
+
+    dirHeader.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 200, clientY: 160 }));
+    const createdBtn = [...document.querySelectorAll('#context-menu button')].find((b) => b.textContent.trim() === 'Created');
+    assert(createdBtn, 'Created column option missing from column chooser');
+    createdBtn.click();
+    assert(dirHeader.textContent.includes('Created'), 'Created column header did not appear');
+
+    dirHeader.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 200, clientY: 160 }));
+    const resetColsBtn = [...document.querySelectorAll('#context-menu button')].find((b) => b.textContent.includes('Reset columns'));
+    assert(resetColsBtn, 'Reset columns action missing');
+    resetColsBtn.click();
+    assert(!dirHeader.textContent.includes('Modified') && !dirHeader.textContent.includes('Created'), 'Reset columns did not restore defaults');
+
+    // Verify quick filter on appDirectory before switching to disposable fixture
     const filterInput = document.querySelector('#tree-filter-input');
     filterInput.value = 'electron';
     filterInput.dispatchEvent(new Event('input', { bubbles: true }));
@@ -223,6 +253,47 @@ async function run() {
     assert(!document.querySelector('#shortcuts-modal').classList.contains('hidden'), 'Shortcuts modal did not open');
     document.querySelector('#shortcuts-close').click();
     assert(document.querySelector('#shortcuts-modal').classList.contains('hidden'), 'Shortcuts modal did not close');
+
+    // Scan disposable fixture to verify files-after-dirs, multi-select, direct delete & economical refresh
+    document.querySelector('#path-input').value = ${JSON.stringify(deleteFixture)};
+    document.querySelector('#scan-button').click();
+    const fixtureBase = ${JSON.stringify(path.basename(deleteFixture))};
+    for (let attempt = 0; attempt < 200 && (document.querySelector('#status-text')?.textContent !== 'Ready' || document.querySelector('.directory-row .name-label')?.textContent !== fixtureBase || document.querySelectorAll('.directory-row.file-row').length < 2); attempt += 1) await delay(50);
+    assert(document.querySelector('#status-text')?.textContent === 'Ready', 'Disposable fixture scan did not complete');
+
+    // Verify directories appear before direct files under root
+    const fixtureRows = [...document.querySelectorAll('.directory-row')];
+    const rowLabels = fixtureRows.map((r) => ({ name: r.querySelector('.name-label')?.textContent, isFile: r.classList.contains('file-row') }));
+    const idxFolderA = rowLabels.findIndex((r) => r.name === 'folderA' && !r.isFile);
+    const idxFolderB = rowLabels.findIndex((r) => r.name === 'folderB' && !r.isFile);
+    const idxRoot1 = rowLabels.findIndex((r) => r.name === 'root1.txt' && r.isFile);
+    const idxRoot2 = rowLabels.findIndex((r) => r.name === 'root2.txt' && r.isFile);
+    assert(idxFolderA > 0 && idxFolderB > 0 && idxRoot1 > 0 && idxRoot2 > 0, 'Expected folders and files missing in All Files: ' + JSON.stringify(rowLabels));
+    assert(Math.max(idxFolderA, idxFolderB) < Math.min(idxRoot1, idxRoot2), 'Files did not appear after directories: ' + JSON.stringify(rowLabels));
+
+    // Multi-select folderB and root1.txt with Click + Ctrl+Click (re-query live DOM after virtual rerender)
+    const findRowByName = (name, isFile) => [...document.querySelectorAll('.directory-row')].find((r) => r.classList.contains('file-row') === isFile && r.querySelector('.name-label')?.textContent === name);
+    findRowByName('folderB', false).click();
+    findRowByName('root1.txt', true).dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }));
+    assert(document.querySelectorAll('.directory-row.selected').length === 2, 'Ctrl+Click multi-select did not select 2 rows');
+
+    // Context menu on multi-selection offers permanent delete
+    findRowByName('root1.txt', true).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 220, clientY: 240 }));
+    const deleteMenuBtn = [...document.querySelectorAll('#context-menu button.danger-item')].find((b) => b.textContent.includes('Delete 2 items permanently'));
+    assert(deleteMenuBtn, 'Multi-select permanent delete context menu item missing');
+    deleteMenuBtn.click();
+
+    // Confirm once in modal
+    assert(!document.querySelector('#delete-modal').classList.contains('hidden'), 'Permanent delete confirmation modal did not open');
+    assert(document.querySelectorAll('.delete-target-row').length === 2, 'Delete modal did not list both selected items');
+    document.querySelector('#delete-confirm-btn').click();
+    for (let attempt = 0; attempt < 200 && !document.querySelector('#delete-modal').classList.contains('hidden'); attempt += 1) await delay(50);
+    assert(document.querySelector('#delete-modal').classList.contains('hidden'), 'Delete modal did not close after confirmation');
+
+    // Economical refresh updated stats and DOM without full rescan
+    assert(document.querySelector('#scan-stats').textContent.includes('2 files · 2 folders'), 'Economical delete refresh did not update stats accurately: ' + document.querySelector('#scan-stats').textContent);
+    const remainingNames = [...document.querySelectorAll('.directory-row .name-label')].map((el) => el.textContent);
+    assert(!remainingNames.includes('folderB') && !remainingNames.includes('root1.txt'), 'Deleted items still appear in All Files: ' + remainingNames.join(', '));
 
     document.querySelector('#path-input').value = ${JSON.stringify(replacementDirectory)};
     document.querySelector('#scan-button').click();
@@ -250,7 +321,7 @@ async function run() {
     for (let attempt = 0; attempt < 100 && !/^dsk1_[A-Za-z0-9_-]{43}$/.test(document.querySelector('#client-key-value')?.textContent || ''); attempt += 1) await delay(50);
     const clientPin = document.querySelector('#client-key-value').textContent;
     assert(/^dsk1_[A-Za-z0-9_-]{43}$/.test(clientPin), 'Connect modal did not generate a valid Client Key: ' + clientPin);
-    return { scan: 'complete', directoryRows, extensionRows, largestRows, zoom: 'passed', escape: 'passed', reveal: 'passed', breadcrumb: 'passed', highlight: 'passed', options: 'passed', cancellation: 'passed', clientPin };
+    return { scan: 'complete', directoryRows, extensionRows, largestRows, zoom: 'passed', escape: 'passed', reveal: 'passed', breadcrumb: 'passed', highlight: 'passed', columns: 'passed', filesAfterDirs: 'passed', multiSelectDelete: 'passed', cancellation: 'passed', clientPin };
   })()`;
   const evaluation = await call('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
   if (evaluation.exceptionDetails) {
@@ -259,17 +330,23 @@ async function run() {
   }
   const localResult = evaluation.result.value;
 
+  // Verify permanent deletions really happened on disk, then mutate folderA and test subtree Refresh over mTLS
+  if (fs.existsSync(path.join(deleteFixture, 'folderB')) || fs.existsSync(path.join(deleteFixture, 'root1.txt'))) {
+    throw new Error('Deleted paths still exist on disk after confirmed direct removal');
+  }
+  await fs.promises.writeFile(path.join(deleteFixture, 'folderA', 'added-after-scan.dat'), Buffer.alloc(4096, 8));
+
   // Spin up a real TLS 1.3 mTLS RemoteAgentServer and test full Electron <-> Agent remote mode.
   const agent = new RemoteAgentServer({
     clientPin: localResult.clientPin,
     bind: '127.0.0.1',
     port: 0,
-    rootJail: appDirectory
+    rootJail: deleteFixture
   });
   let remoteResult;
   try {
     const info = await agent.start();
-    const remoteExpression = `(async () => {
+    const remoteConnectExpr = `(async () => {
       const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
       const assert = (condition, message) => { if (!condition) throw new Error(message); };
       const input = document.querySelector('#connect-bundle-input');
@@ -284,12 +361,38 @@ async function run() {
       assert(!document.querySelector('#remote-status-badge').classList.contains('hidden'), 'Remote mTLS status badge did not appear');
       assert(document.querySelector('#status-text')?.textContent === 'Ready', 'Remote scan did not complete');
       assert(document.querySelector('#treemap canvas'), 'Remote scan did not draw treemap');
+      assert(document.querySelector('#scan-stats').textContent.includes('3 files · 2 folders'), 'Initial remote fixture stats unexpected: ' + document.querySelector('#scan-stats').textContent);
+      return true;
+    })()`;
+    const r1 = await call('Runtime.evaluate', { expression: remoteConnectExpr, awaitPromise: true, returnByValue: true });
+    if (r1.exceptionDetails) {
+      if (consoleMessages.length) console.error('Browser console:\n' + consoleMessages.join('\n'));
+      throw new Error(r1.exceptionDetails.exception?.description || r1.exceptionDetails.text);
+    }
+
+    // Mutate folderA on the "remote" disk and use right-click -> Refresh folder over mTLS!
+    await fs.promises.writeFile(path.join(deleteFixture, 'folderA', 'remote-refreshed.bin'), Buffer.alloc(8192, 6));
+
+    const remoteVerifyExpr = `(async () => {
+      const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const assert = (condition, message) => { if (!condition) throw new Error(message); };
+
+      const folderARow = [...document.querySelectorAll('.directory-row')].find((r) => !r.classList.contains('file-row') && r.querySelector('.name-label')?.textContent === 'folderA');
+      assert(folderARow, 'folderA row not found in remote tree');
+      folderARow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 200, clientY: 220 }));
+      const refreshBtn = [...document.querySelectorAll('#context-menu button')].find((b) => b.textContent.trim() === 'Refresh folder');
+      assert(refreshBtn, 'Refresh folder action missing from directory context menu');
+      refreshBtn.click();
+      for (let attempt = 0; attempt < 200 && !document.querySelector('#scan-stats').textContent.includes('4 files · 2 folders'); attempt += 1) await delay(50);
+      assert(document.querySelector('#scan-stats').textContent.includes('4 files · 2 folders'), 'Subtree refresh did not update remote stats: ' + document.querySelector('#scan-stats').textContent);
+      for (let attempt = 0; attempt < 100 && ![...document.querySelectorAll('.directory-row.file-row .name-label')].some((el) => el.textContent === 'remote-refreshed.bin'); attempt += 1) await delay(50);
+      assert([...document.querySelectorAll('.directory-row.file-row .name-label')].some((el) => el.textContent === 'remote-refreshed.bin'), 'Refreshed subtree file did not appear in All Files');
 
       document.querySelector('#open-button').click();
       for (let attempt = 0; attempt < 100 && !document.querySelector('.browse-item'); attempt += 1) await delay(50);
       assert(!document.querySelector('#remote-browse-modal').classList.contains('hidden'), 'Remote folder browser did not open');
       const remoteFolderNames = [...document.querySelectorAll('.browse-item')].map((el) => el.textContent.trim());
-      assert(remoteFolderNames.includes('renderer') && remoteFolderNames.includes('src'), 'Remote folder browser missing expected directories: ' + remoteFolderNames.join(', '));
+      assert(remoteFolderNames.includes('folderA'), 'Remote folder browser missing expected directory: ' + remoteFolderNames.join(', '));
       document.querySelector('#remote-browse-close').click();
 
       document.querySelector('#connect-button').click();
@@ -297,9 +400,9 @@ async function run() {
       document.querySelector('[data-conn-action="disconnect"]').click();
       for (let attempt = 0; attempt < 200 && document.querySelector('#connect-button.is-remote'); attempt += 1) await delay(50);
       assert(!document.querySelector('#connect-button.is-remote'), 'Disconnect did not return UI to local mode');
-      return { remoteMtls: 'passed', remoteBrowse: 'passed', remoteDisconnect: 'passed' };
+      return { remoteMtls: 'passed', remoteSubtreeRefresh: 'passed', remoteBrowse: 'passed', remoteDisconnect: 'passed' };
     })()`;
-    const remoteEval = await call('Runtime.evaluate', { expression: remoteExpression, awaitPromise: true, returnByValue: true });
+    const remoteEval = await call('Runtime.evaluate', { expression: remoteVerifyExpr, awaitPromise: true, returnByValue: true });
     if (remoteEval.exceptionDetails) {
       if (consoleMessages.length) console.error('Browser console:\n' + consoleMessages.join('\n'));
       throw new Error(remoteEval.exceptionDetails.exception?.description || remoteEval.exceptionDetails.text);
@@ -314,6 +417,9 @@ async function run() {
   socket.close();
   delete localResult.clientPin;
   return { ...localResult, ...remoteResult };
+  } finally {
+    await fs.promises.rm(deleteFixture, { recursive: true, force: true });
+  }
 }
 
 (async () => {

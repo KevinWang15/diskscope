@@ -4,17 +4,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 
-class FileSystem {
-  async readdir() { throw new Error('FileSystem.readdir is not implemented'); }
-  async stat() { throw new Error('FileSystem.stat is not implemented'); }
-  async realpath() { throw new Error('FileSystem.realpath is not implemented'); }
-  async roots() { throw new Error('FileSystem.roots is not implemented'); }
-  home() { throw new Error('FileSystem.home is not implemented'); }
-}
+const EMPTY_EXTENSION = '(no extension)';
 
-class NodeFileSystem extends FileSystem {
+class NodeFileSystem {
   constructor() {
-    super();
     this.promises = fs.promises;
   }
 
@@ -24,15 +17,22 @@ class NodeFileSystem extends FileSystem {
 
   async stat(target) {
     const stat = await this.promises.stat(target, { bigint: true });
+    const mtimeMs = Number(stat.mtimeMs);
+    const birthtimeMs = Number(stat.birthtimeMs);
     return {
       dev: String(stat.dev),
       ino: String(stat.ino),
       size: Number(stat.size),
       blocks: Number(stat.blocks),
-      mtimeMs: Number(stat.mtimeMs),
+      mtimeMs: Number.isFinite(mtimeMs) ? mtimeMs : 0,
+      birthtimeMs: Number.isFinite(birthtimeMs) && birthtimeMs > 0 ? birthtimeMs : 0,
       isFile: () => stat.isFile(),
       isDirectory: () => stat.isDirectory()
     };
+  }
+
+  remove(target) {
+    return this.promises.rm(target, { recursive: true, force: false });
   }
 
   realpath(target) {
@@ -76,6 +76,47 @@ class NodeFileSystem extends FileSystem {
     directories.sort((left, right) => left.name.localeCompare(right.name, undefined, { numeric: true }));
     return directories;
   }
+
+  async listFiles(directory) {
+    const entries = await this.readdir(directory);
+    const candidates = [];
+    for (const entry of entries) {
+      try {
+        if (entry.isSymbolicLink() || entry.isDirectory()) continue;
+        candidates.push(entry);
+      } catch { /* Skip unreadable dirent metadata. */ }
+    }
+    const files = [];
+    const seen = new Set();
+    const concurrency = 32;
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < candidates.length) {
+        const entry = candidates[cursor++];
+        const target = joinPath(directory, entry.name);
+        try {
+          const stat = await this.stat(target);
+          if (!stat.isFile()) continue;
+          const identity = `${stat.dev}:${stat.ino}`;
+          if (stat.ino !== '0' && seen.has(identity)) continue;
+          if (stat.ino !== '0') seen.add(identity);
+          const logical = Number.isFinite(stat.size) ? stat.size : 0;
+          const physical = allocatedSize(stat, logical);
+          files.push({
+            path: target,
+            name: entry.name,
+            logical,
+            physical,
+            modified: stat.mtimeMs || 0,
+            created: stat.birthtimeMs || 0,
+            extension: extensionOf(entry.name) || EMPTY_EXTENSION
+          });
+        } catch { /* Skip unreadable individual files. */ }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, candidates.length) }, worker));
+    return files;
+  }
 }
 
 function validTarget(target) {
@@ -91,6 +132,25 @@ function isWithinRoot(targetPath, rootPath) {
   const resolvedRoot = path.resolve(rootPath);
   const relative = path.relative(resolvedRoot, resolvedTarget);
   return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+}
+
+function isFilesystemRoot(targetPath) {
+  const resolved = path.resolve(targetPath);
+  return path.parse(resolved).root === resolved;
+}
+
+function pruneNestedPaths(paths) {
+  const unique = [...new Set(paths.map((p) => path.resolve(p)))];
+  unique.sort((a, b) => a.length - b.length || a.localeCompare(b));
+  const kept = [];
+  for (const candidate of unique) {
+    const covered = kept.some((ancestor) => {
+      const rel = path.relative(ancestor, candidate);
+      return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+    });
+    if (!covered) kept.push(candidate);
+  }
+  return kept;
 }
 
 function parentOf(directory) {
@@ -121,10 +181,12 @@ function joinPath(parent, name) {
 }
 
 module.exports = {
-  FileSystem,
+  EMPTY_EXTENSION,
   NodeFileSystem,
   validTarget,
   isWithinRoot,
+  isFilesystemRoot,
+  pruneNestedPaths,
   parentOf,
   extensionOf,
   allocatedSize,

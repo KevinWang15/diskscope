@@ -1,6 +1,7 @@
 'use strict';
 
 const {
+  EMPTY_EXTENSION,
   NodeFileSystem,
   extensionOf,
   allocatedSize,
@@ -8,7 +9,11 @@ const {
   joinPath
 } = require('./filesystem');
 
-const EMPTY_EXTENSION = '(no extension)';
+function isPathInsideOrEqual(filePath, target) {
+  if (filePath === target) return true;
+  if (target.endsWith('/') || target.endsWith('\\')) return filePath.startsWith(target);
+  return filePath.startsWith(`${target}/`) || filePath.startsWith(`${target}\\`);
+}
 
 function makeLimiter(maximum, isCancelled) {
   let active = 0;
@@ -160,9 +165,10 @@ function createScanSession(options) {
     totalPhysical += physical;
     totalFiles += 1;
     const modified = Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : 0;
+    const created = Number.isFinite(stat.birthtimeMs) && stat.birthtimeMs > 0 ? stat.birthtimeMs : 0;
     const extension = extensionOf(entry.name);
-    rememberFile({ path: target, name: entry.name, logical, physical, modified, extension: extension || EMPTY_EXTENSION });
-    return { logical, physical, modified, extension };
+    rememberFile({ path: target, name: entry.name, logical, physical, modified, created, extension: extension || EMPTY_EXTENSION });
+    return { logical, physical, modified, created, extension };
   }
 
   function finishEmptyDirectory(node, details = {}) {
@@ -172,11 +178,12 @@ function createScanSession(options) {
         id: node.id, logical: 0, physical: 0, ownLogical: 0, ownPhysical: 0,
         ownFileCount: 0, fileCount: 0, directoryCount: 0, extensions: [],
         dominantExtension: EMPTY_EXTENSION, dominantLogical: 0, dominantPhysical: 0,
-        lastModified: 0, error: details.error || null, complete: true,
+        lastModified: details.lastModified || 0, created: details.created || 0,
+        error: details.error || null, complete: true,
         ...details
       }
     });
-    return { logical: 0, physical: 0, fileCount: 0, directoryCount: 0, dominant: null, errors: details.error ? 1 : 0 };
+    return { logical: 0, physical: 0, fileCount: 0, directoryCount: 0, lastModified: details.lastModified || 0, dominant: null, errors: details.error ? 1 : 0 };
   }
 
   async function scanDirectory(node) {
@@ -186,23 +193,26 @@ function createScanSession(options) {
     let ownPhysical = 0;
     let ownFiles = 0;
     let lastModified = 0;
+    let created = 0;
     let errors = 0;
     let entries;
 
     try {
       const stat = await limitStat(() => filesystem.stat(node.path));
+      if (Number.isFinite(stat.mtimeMs)) lastModified = stat.mtimeMs;
+      if (Number.isFinite(stat.birthtimeMs) && stat.birthtimeMs > 0) created = stat.birthtimeMs;
       if (rootDevice === null) rootDevice = stat.dev;
-      if (node.parentId !== null && stat.dev !== rootDevice) return finishEmptyDirectory(node, { mounted: true });
+      if (node.parentId !== null && stat.dev !== rootDevice) return finishEmptyDirectory(node, { mounted: true, lastModified, created });
       if (stat.ino !== '0') {
         const identity = `${stat.dev}:${stat.ino}`;
         const existing = seenDirectories.get(identity);
-        if (existing && existing !== node.path) return finishEmptyDirectory(node, { aliasOf: existing });
+        if (existing && existing !== node.path) return finishEmptyDirectory(node, { aliasOf: existing, lastModified, created });
         seenDirectories.set(identity, node.path);
       }
       entries = await limitDirectory(() => filesystem.readdir(node.path));
     } catch (error) {
       totalErrors += 1;
-      return finishEmptyDirectory(node, { error: error.message });
+      return finishEmptyDirectory(node, { error: error.message, lastModified, created });
     }
     if (!entries || cancelled) return null;
 
@@ -256,6 +266,7 @@ function createScanSession(options) {
       physical += summary.physical;
       fileCount += summary.fileCount;
       directoryCount += summary.directoryCount;
+      lastModified = Math.max(lastModified, summary.lastModified || 0);
       errors += summary.errors;
       if (summary.dominant && summary.dominant.logical > dominant.logical) {
         dominant = summary.dominant;
@@ -264,7 +275,7 @@ function createScanSession(options) {
     }
 
     const summary = {
-      logical, physical, fileCount, directoryCount,
+      logical, physical, fileCount, directoryCount, lastModified,
       dominant: { extension: dominant.extension, logical: dominant.logical, physical: dominantPhysical },
       errors
     };
@@ -280,11 +291,58 @@ function createScanSession(options) {
         dominantLogical: dominant.logical,
         dominantPhysical,
         lastModified,
+        created,
         error: errors ? `${errors} unreadable entr${errors === 1 ? 'y' : 'ies'}` : null,
         complete: true
       }
     });
     return summary;
+  }
+
+  function prunePaths(deletedPaths) {
+    if (!Array.isArray(deletedPaths) || !deletedPaths.length) return;
+    const isRemoved = (filePath) => deletedPaths.some((target) => isPathInsideOrEqual(filePath, target));
+    largest = largest.filter((file) => !isRemoved(file.path));
+    for (const [ext, files] of largestByExtension) {
+      const kept = files.filter((file) => !isRemoved(file.path));
+      if (kept.length) largestByExtension.set(ext, kept);
+      else largestByExtension.delete(ext);
+    }
+  }
+
+  function getAllLargestByExtension() {
+    const snapshot = {};
+    for (const [ext, files] of largestByExtension) {
+      snapshot[ext] = files.slice();
+    }
+    return snapshot;
+  }
+
+  function replaceSubtreeLargest(subtreeRootPath, newLargest = [], newLargestByExtension = {}) {
+    if (typeof subtreeRootPath !== 'string' || !subtreeRootPath) return;
+    prunePaths([subtreeRootPath]);
+    const existingGlobal = new Set(largest.map((file) => file.path));
+    for (const file of newLargest) {
+      if (!file || existingGlobal.has(file.path)) continue;
+      existingGlobal.add(file.path);
+      insertBySize(largest, file);
+    }
+    if (newLargestByExtension && typeof newLargestByExtension === 'object') {
+      for (const [ext, files] of Object.entries(newLargestByExtension)) {
+        if (!Array.isArray(files) || !files.length) continue;
+        let list = largestByExtension.get(ext);
+        if (!list) {
+          list = [];
+          largestByExtension.set(ext, list);
+        }
+        const existingExt = new Set(list.map((file) => file.path));
+        for (const file of files) {
+          if (!file || existingExt.has(file.path)) continue;
+          existingExt.add(file.path);
+          insertBySize(list, file);
+        }
+      }
+    }
   }
 
   function cancel() {
@@ -325,6 +383,9 @@ function createScanSession(options) {
     start,
     cancel,
     getLargest,
+    getAllLargestByExtension,
+    prunePaths,
+    replaceSubtreeLargest,
     isComplete: () => scanComplete,
     isCancelled: () => cancelled
   };

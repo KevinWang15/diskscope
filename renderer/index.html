@@ -49,7 +49,6 @@
           <div class="toolbar-group">
             <button id="zoom-out-button" class="tool-button icon-only" title="Zoom out of treemap (Escape)" aria-label="Zoom out of treemap" disabled><i data-lucide="zoom-out"></i></button>
             <button id="zoom-in-button" class="tool-button icon-only" title="Zoom treemap to selected directory (Enter)" aria-label="Zoom to selected directory"><i data-lucide="zoom-in"></i></button>
-            <button id="treemap-settings-button" class="tool-button" title="Treemap display settings" aria-haspopup="true" aria-expanded="false"><i data-lucide="sliders-horizontal"></i><span>Treemap</span></button>
           </div>
           <span class="toolbar-separator"></span>
           <button id="connect-button" class="tool-button connect-btn" title="Connect to a remote machine over TLS 1.3 mTLS (Ctrl+Shift+C)" aria-haspopup="true" aria-expanded="false">
@@ -58,71 +57,7 @@
         </div>
       </div>
 
-      <div id="connection-popover" class="options-popover connection-popover hidden" role="dialog" aria-label="Remote connection details"></div>
-
-      <div id="treemap-options" class="options-popover hidden" role="dialog" aria-label="Treemap display settings">
-        <div class="option-heading">
-          <span>Treemap Display</span>
-          <button id="reset-options-button" class="option-reset-btn" type="button" title="Reset display settings to defaults"><i data-lucide="rotate-ccw"></i> Reset</button>
-        </div>
-        <label class="toggle-row">
-          <span class="toggle-copy">
-            <strong>Show tile labels</strong>
-            <small>Display directory and extension names on blocks</small>
-          </span>
-          <span class="switch"><input id="show-labels" type="checkbox" checked><span class="switch-track"></span></span>
-        </label>
-        <label class="toggle-row">
-          <span class="toggle-copy">
-            <strong>File-type breakdown bars</strong>
-            <small>Color folder blocks by their extension composition</small>
-          </span>
-          <span class="switch"><input id="show-parts" type="checkbox" checked><span class="switch-track"></span></span>
-        </label>
-        <label class="toggle-row">
-          <span class="toggle-copy">
-            <strong>Peek past single-child folders</strong>
-            <small>Skip redundant single-child veils to show nested splits</small>
-          </span>
-          <span class="switch"><input id="skip-single-child" type="checkbox" checked><span class="switch-track"></span></span>
-        </label>
-        <label class="toggle-row">
-          <span class="toggle-copy">
-            <strong>Emphasize directory frames</strong>
-            <small>Increase spacing between sibling blocks</small>
-          </span>
-          <span class="switch"><input id="show-frames" type="checkbox"><span class="switch-track"></span></span>
-        </label>
-        <label class="toggle-row">
-          <span class="toggle-copy">
-            <strong>Rounded tiles</strong>
-            <small>Soften block corners in the treemap</small>
-          </span>
-          <span class="switch"><input id="rounded-tiles" type="checkbox" checked><span class="switch-track"></span></span>
-        </label>
-        <div class="option-divider"></div>
-        <label class="toggle-row">
-          <span class="toggle-copy">
-            <strong>Use logical file size</strong>
-            <small>Measure apparent byte length instead of allocated blocks</small>
-          </span>
-          <span class="switch"><input id="use-logical" type="checkbox"><span class="switch-track"></span></span>
-        </label>
-        <label class="select-row">
-          <span class="toggle-copy">
-            <strong>Maximum depth</strong>
-            <small>Hierarchy levels drawn in the treemap</small>
-          </span>
-          <select id="max-depth">
-            <option value="3">3 levels</option>
-            <option value="4">4 levels</option>
-            <option value="5">5 levels</option>
-            <option value="6" selected>6 levels</option>
-            <option value="8">8 levels</option>
-            <option value="12">12 levels</option>
-          </select>
-        </label>
-      </div>
+      <div id="connection-popover" class="connection-popover hidden" role="dialog" aria-label="Remote connection details"></div>
     </header>
 
     <main id="workspace" class="workspace">
@@ -133,35 +68,22 @@
             <button id="largest-files-tab" class="panel-tab" title="Largest files in this scan"><i data-lucide="list-ordered"></i> <span id="largest-files-label">Largest Files</span></button>
             <div class="inline-search" title="Filter visible items (Ctrl+F)">
               <i data-lucide="search"></i>
-              <input id="tree-filter-input" type="text" spellcheck="false" placeholder="Filter folders…" aria-label="Filter folders or files">
+              <input id="tree-filter-input" type="text" spellcheck="false" placeholder="Filter folders &amp; files…" aria-label="Filter folders or files">
               <button id="tree-filter-clear" class="inline-clear hidden" type="button" title="Clear search filter" aria-label="Clear search filter"><i data-lucide="x"></i></button>
             </div>
             <span id="root-summary" class="panel-summary"></span>
           </div>
 
           <div id="directory-container" class="data-view">
-            <div class="data-header directory-grid">
-              <button data-sort="name"><span>Name</span><span class="sortmark"></span></button>
-              <button data-sort="proportion"><span>Size Proportion</span><span class="sortmark"></span></button>
-              <button data-sort="percentage" class="num-col active-sort"><span>Percentage</span><span class="sortmark">▼</span></button>
-              <button data-sort="physical" class="num-col"><span>Physical Size</span><span class="sortmark"></span></button>
-              <button data-sort="logical" class="num-col"><span>Logical Size</span><span class="sortmark"></span></button>
-              <button data-sort="files" class="num-col"><span>Files</span><span class="sortmark"></span></button>
-            </div>
+            <div id="directory-header" class="data-header directory-grid" data-table-header="directory" title="Right-click header to choose columns"></div>
             <div id="directory-scroll" class="virtual-scroll" tabindex="0" aria-label="Directory rows">
               <div id="directory-spacer"><div id="directory-rows"></div></div>
             </div>
           </div>
 
           <div id="largest-container" class="data-view hidden">
-            <div class="data-header largest-grid">
-              <button data-largest-sort="name"><span>Name</span><span class="sortmark"></span></button>
-              <button data-largest-sort="folder"><span>Folder</span><span class="sortmark"></span></button>
-              <button data-largest-sort="physical" class="num-col"><span>Physical Size</span><span class="sortmark"></span></button>
-              <button data-largest-sort="logical" class="num-col active-sort"><span>Logical Size</span><span class="sortmark">▼</span></button>
-              <button data-largest-sort="extension"><span>Type</span><span class="sortmark"></span></button>
-            </div>
-            <div id="largest-scroll" class="virtual-scroll"><div id="largest-rows"></div></div>
+            <div id="largest-header" class="data-header largest-grid" data-table-header="largest" title="Right-click header to choose columns"></div>
+            <div id="largest-scroll" class="virtual-scroll" tabindex="0" aria-label="Largest files"><div id="largest-rows"></div></div>
           </div>
         </section>
 
@@ -178,13 +100,7 @@
             <span id="extension-count" class="panel-summary"></span>
           </div>
           <div id="extension-bar" class="composition-bar" role="group" aria-label="File type space breakdown"></div>
-          <div class="data-header extension-grid">
-            <button data-ext-sort="extension"><span>Type</span><span class="sortmark"></span></button>
-            <span class="swatch-col" aria-label="Color"></span>
-            <span>Description</span>
-            <button data-ext-sort="bytes" class="num-col active-sort"><span>Bytes</span><span class="sortmark">▼</span></button>
-            <button data-ext-sort="percent" class="num-col"><span>%</span><span class="sortmark"></span></button>
-          </div>
+          <div id="extension-header" class="data-header extension-grid" data-table-header="extension" title="Right-click header to choose columns"></div>
           <div id="extension-scroll" class="virtual-scroll"><div id="extension-rows"></div></div>
           <div id="extension-detail" class="selection-detail"><span class="muted">Select an extension to show only matching files.</span></div>
         </section>
@@ -327,6 +243,35 @@
     </div>
   </div>
 
+  <div id="delete-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="delete-modal-title">
+    <div class="modal-card delete-modal-card">
+      <div class="modal-header">
+        <div class="modal-title-wrap">
+          <span class="danger-icon-pill"><i data-lucide="trash-2"></i></span>
+          <div>
+            <h2 id="delete-modal-title">Permanently delete items?</h2>
+            <p id="delete-modal-subtitle" class="modal-subtitle">Files are removed directly from disk without using the Recycle Bin or Trash.</p>
+          </div>
+        </div>
+        <button id="delete-modal-close" class="icon-close-btn" type="button" aria-label="Close delete confirmation"><i data-lucide="x"></i></button>
+      </div>
+      <div id="delete-warning-banner" class="delete-warning-banner">
+        <i data-lucide="triangle-alert"></i>
+        <span>This action permanently deletes the selected items and <strong>cannot be undone</strong>.</span>
+      </div>
+      <div id="delete-target-list" class="delete-target-list"></div>
+      <div class="delete-summary-bar">
+        <span id="delete-summary-count"></span>
+        <strong id="delete-summary-size"></strong>
+      </div>
+      <div class="modal-footer">
+        <span id="delete-status-msg" class="connect-status-msg"></span>
+        <button id="delete-cancel-btn" class="secondary-button" type="button">Cancel</button>
+        <button id="delete-confirm-btn" class="danger-button" type="button"><i data-lucide="trash-2"></i> <span>Delete Permanently</span></button>
+      </div>
+    </div>
+  </div>
+
   <div id="shortcuts-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
     <div class="modal-card">
       <div class="modal-header">
@@ -345,7 +290,9 @@
           <div class="shortcut-row"><span>Stop active scan</span><span class="keys"><kbd>Ctrl</kbd><kbd>.</kbd></span></div>
           <div class="shortcut-row"><span>Go to parent folder</span><span class="keys"><kbd>Alt</kbd><kbd>↑</kbd></span></div>
           <div class="shortcut-row"><span>Quick filter folders / files</span><span class="keys"><kbd>Ctrl</kbd><kbd>F</kbd></span></div>
-          <div class="shortcut-row"><span>Copy selected path</span><span class="keys"><kbd>Ctrl</kbd><kbd>C</kbd></span></div>
+          <div class="shortcut-row"><span>Copy selected path(s)</span><span class="keys"><kbd>Ctrl</kbd><kbd>C</kbd></span></div>
+          <div class="shortcut-row"><span>Multi-select items</span><span class="keys"><kbd>Ctrl</kbd> / <kbd>Shift</kbd> + <kbd>Click</kbd></span></div>
+          <div class="shortcut-row"><span>Delete selected permanently</span><span class="keys"><kbd>Del</kbd></span></div>
         </div>
         <div class="shortcut-section">
           <h3>Treemap &amp; Directory Tree</h3>

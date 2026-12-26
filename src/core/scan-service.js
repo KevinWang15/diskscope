@@ -5,9 +5,12 @@ const os = require('node:os');
 const path = require('node:path');
 const { Worker } = require('node:worker_threads');
 const {
+  EMPTY_EXTENSION,
   NodeFileSystem,
   validTarget,
   isWithinRoot,
+  isFilesystemRoot,
+  pruneNestedPaths,
   parentOf
 } = require('./filesystem');
 const { createScanSession } = require('./scanner-engine');
@@ -93,6 +96,16 @@ class WorkerScanRunner {
           pendingLargest.set(requestId, { resolve, reject, timer });
           worker.postMessage({ type: 'largest', jobId, requestId, extension });
         });
+      },
+      prunePaths(paths) {
+        if (!closed && paths.length) {
+          try { worker.postMessage({ type: 'prune', jobId, paths }); } catch {}
+        }
+      },
+      replaceSubtreeLargest(rootPath, largest, largestByExtension) {
+        if (!closed && rootPath) {
+          try { worker.postMessage({ type: 'replace-subtree', jobId, rootPath, largest, largestByExtension }); } catch {}
+        }
       }
     };
   }
@@ -132,6 +145,12 @@ class DirectScanRunner {
       getLargest(extension) {
         if (closed || !session.isComplete()) return Promise.resolve([]);
         return Promise.resolve(session.getLargest(extension));
+      },
+      prunePaths(paths) {
+        if (!closed && paths.length) session.prunePaths(paths);
+      },
+      replaceSubtreeLargest(rootPath, largest, largestByExtension) {
+        if (!closed && rootPath) session.replaceSubtreeLargest(rootPath, largest, largestByExtension);
       }
     };
   }
@@ -204,6 +223,12 @@ class ScanService extends EventEmitter {
     return { directory, parent, entries };
   }
 
+  async listDirectoryFiles(target) {
+    const directory = await this.resolveAllowedDirectory(target);
+    const files = await this.filesystem.listFiles(directory);
+    return { directory, files };
+  }
+
   stopScan(jobId, terminate = false) {
     const scan = this.scans.get(jobId);
     if (!scan) return false;
@@ -261,6 +286,126 @@ class ScanService extends EventEmitter {
     const scan = this.scans.get(jobId);
     if (!scan || !scan.complete || typeof extension !== 'string') return [];
     return scan.handle.getLargest(extension);
+  }
+
+  async scanSubtree(target, options = {}) {
+    let directory;
+    try {
+      directory = await this.resolveAllowedDirectory(target);
+    } catch (error) {
+      if (error && error.code === 'ENOENT') {
+        const resolved = validTarget(target);
+        if (this.rootJail) {
+          const jailReal = await this.filesystem.realpath(this.rootJail);
+          if (!isWithinRoot(resolved, jailReal)) {
+            throw new Error(`Access is restricted to ${jailReal}.`);
+          }
+        }
+        for (const scan of this.scans.values()) {
+          scan.handle.prunePaths?.([resolved]);
+        }
+        return { directory: resolved, missing: true, nodes: [], largest: [] };
+      }
+      throw error;
+    }
+
+    const nodesById = new Map();
+    let sessionLargest = [];
+    let fatalError = null;
+    const session = createScanSession({
+      jobId: 0,
+      rootPath: directory,
+      filesystem: this.filesystem,
+      directoryConcurrency: options.directoryConcurrency,
+      statConcurrency: options.statConcurrency,
+      largestLimit: 100,
+      onBatch: (batch) => {
+        for (const record of batch.records) {
+          if (record.op === 'add') {
+            nodesById.set(record.node.id, {
+              ...record.node,
+              logical: 0,
+              physical: 0,
+              ownLogical: 0,
+              ownPhysical: 0,
+              ownFileCount: 0,
+              fileCount: 0,
+              directoryCount: 0,
+              extensions: [],
+              dominantExtension: EMPTY_EXTENSION,
+              dominantLogical: 0,
+              dominantPhysical: 0,
+              lastModified: 0,
+              created: 0,
+              error: null,
+              complete: false
+            });
+          } else if (record.op === 'done') {
+            const existing = nodesById.get(record.node.id);
+            if (existing) Object.assign(existing, record.node);
+          }
+        }
+      },
+      onComplete: (message) => {
+        sessionLargest = message.largest || [];
+      },
+      onFatal: (message) => {
+        fatalError = new Error(message.error || 'Subtree scan failed.');
+      }
+    });
+
+    const ok = await session.start();
+    if (fatalError) throw fatalError;
+    if (!ok) throw new Error('Subtree scan did not complete.');
+
+    const largestByExtension = session.getAllLargestByExtension();
+    for (const scan of this.scans.values()) {
+      scan.handle.replaceSubtreeLargest?.(directory, sessionLargest, largestByExtension);
+    }
+
+    return {
+      directory,
+      missing: false,
+      nodes: [...nodesById.values()],
+      largest: sessionLargest
+    };
+  }
+
+  async deletePaths(rawPaths) {
+    if (!Array.isArray(rawPaths) || rawPaths.length === 0) {
+      throw new Error('At least one path is required to delete.');
+    }
+    const validated = rawPaths.map((target) => validTarget(target));
+    const canonical = pruneNestedPaths(validated);
+    const jailReal = this.rootJail ? await this.filesystem.realpath(this.rootJail) : null;
+    const deleted = [];
+    const failed = [];
+
+    for (const target of canonical) {
+      try {
+        if (isFilesystemRoot(target)) {
+          throw new Error('Refusing to delete a filesystem root.');
+        }
+        if (jailReal) {
+          const parentReal = await this.filesystem.realpath(path.dirname(target));
+          const resolvedInJail = path.join(parentReal, path.basename(target));
+          if (!isWithinRoot(resolvedInJail, jailReal) || path.resolve(resolvedInJail) === path.resolve(jailReal)) {
+            throw new Error(`Deletion is restricted to items inside ${jailReal}.`);
+          }
+        }
+        await this.filesystem.remove(target);
+        deleted.push(target);
+      } catch (error) {
+        failed.push({ path: target, error: error.message || String(error) });
+      }
+    }
+
+    if (deleted.length) {
+      for (const scan of this.scans.values()) {
+        scan.handle.prunePaths?.(deleted);
+      }
+    }
+    return { deleted, failed };
   }
 
   async getMetrics() {

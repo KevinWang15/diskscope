@@ -97,6 +97,56 @@
     return clean.includes(':') && !clean.startsWith('[') ? `[${clean}]:${port}` : `${clean}:${port}`;
   }
 
+  function parentPathOf(targetPath) {
+    if (!targetPath) return '';
+    const trimmed = targetPath.length > 1 ? targetPath.replace(/[\\/]+$/, '') : targetPath;
+    if (!trimmed || trimmed === '/' || /^[A-Za-z]:$/.test(trimmed)) return '';
+    const sep = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+    if (sep < 0) return '';
+    if (sep === 0) return trimmed.startsWith('/') ? '/' : '';
+    const parent = trimmed.slice(0, sep);
+    return /^[A-Za-z]:$/.test(parent) ? `${parent}\\` : parent;
+  }
+
+  function stripIpcError(error) {
+    return String(error?.message || error || 'Operation failed.').replace(/^Error invoking remote method '[^']+': Error: /, '');
+  }
+
+  function formatTimestamp(ms) {
+    if (!Number.isFinite(ms) || ms <= 0) return '—';
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return '—';
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function formatFullTimestamp(ms) {
+    if (!Number.isFinite(ms) || ms <= 0) return 'Unavailable';
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? 'Unavailable' : d.toLocaleString();
+  }
+
+  function isPathInside(candidate, ancestor) {
+    if (!candidate || !ancestor) return false;
+    const normA = ancestor.replace(/[\\/]+$/, '');
+    if (candidate === ancestor || candidate === normA) return true;
+    return candidate.startsWith(`${normA}/`) || candidate.startsWith(`${normA}\\`);
+  }
+
+  function pruneNestedItems(items) {
+    const unique = new Map();
+    for (const item of items) {
+      if (item?.path && !unique.has(item.path)) unique.set(item.path, item);
+    }
+    const sorted = [...unique.values()].sort((a, b) => a.path.length - b.path.length || a.path.localeCompare(b.path));
+    const kept = [];
+    for (const candidate of sorted) {
+      const covered = kept.some((existing) => existing.kind === 'dir' && isPathInside(candidate.path, existing.path));
+      if (!covered) kept.push(candidate);
+    }
+    return kept;
+  }
+
   function displayExtension(extension) {
     return extension === EMPTY_EXTENSION ? '(none)' : `.${extension}`;
   }
@@ -201,6 +251,12 @@
     formatPercent,
     formatDuration,
     formatHostPort,
+    parentPathOf,
+    stripIpcError,
+    formatTimestamp,
+    formatFullTimestamp,
+    isPathInside,
+    pruneNestedItems,
     displayExtension,
     descriptionForExtension,
     hashText,

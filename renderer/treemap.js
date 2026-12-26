@@ -55,7 +55,7 @@
     }
 
     function buildPartsForNode(nodeId, totalWeight) {
-      if (!state.settings.showParts || state.highlightExtension || totalWeight <= 0) return null;
+      if (state.highlightExtension || totalWeight <= 0) return null;
       const map = state.subtreeExtensions.get(nodeId);
       if (!map || map.size === 0) return null;
       const sorted = [...map.entries()].sort((a, b) => b[1] - a[1]);
@@ -91,7 +91,7 @@
     function buildDirectoryItem(node, level) {
       const metric = ctx.metric();
       const children = [];
-      if (level < state.settings.maxDepth) {
+      if (level < 6) {
         const descendants = ctx.visibleChildren(node).sort((a, b) => ctx.nodeSize(b) - ctx.nodeSize(a));
         for (const child of descendants) {
           const item = buildDirectoryItem(child, level + 1);
@@ -133,19 +133,19 @@
 
     function buildStyle() {
       return {
-        gap: state.settings.frames ? 5 : 2,
-        cornerRadius: state.settings.rounded ? 4 : 0,
+        gap: 2,
+        cornerRadius: 4,
         fontFamily: '"Inter", "Segoe UI", "Liberation Sans", sans-serif',
         minFontSize: 8,
         maxFontSize: 13,
         fontWeight: 600,
-        textColor: state.settings.labels ? '#f5f8fc' : 'rgba(0,0,0,0)',
-        textStroke: state.settings.labels ? 'rgba(8, 12, 18, 0.84)' : null,
+        textColor: '#f5f8fc',
+        textStroke: 'rgba(8, 12, 18, 0.84)',
         textAlign: 'start',
         textPadding: 6,
         hoverOpacity: 0.45,
         hoverFilter: 'brightness(114%) saturate(116%)',
-        previewSingleChild: !state.settings.skipSingleChild
+        previewSingleChild: false
       };
     }
 
@@ -275,9 +275,14 @@
       } else if (type === 'zoom') {
         state.canZoomOut = Boolean(payload.canZoomOut);
         if (payload.node && payload.node.kind === 'directory') {
-          state.activeTreeNodeId = payload.node.nodeId;
-          ctx.selectDirectory(payload.node.nodeId, { zoom: false, keepExtension: true, updateBreadcrumb: true });
+          const zoomedId = payload.node.nodeId;
+          state.activeTreeNodeId = zoomedId;
+          const fromTreeSelection = state.pendingZoomNodeId === zoomedId;
+          state.pendingZoomNodeId = null;
+          if (fromTreeSelection) renderBreadcrumb(zoomedId);
+          else ctx.selectDirectory(zoomedId, { zoom: false, keepExtension: true, updateBreadcrumb: true });
         } else {
+          state.pendingZoomNodeId = null;
           state.activeTreeNodeId = state.rootId;
           renderBreadcrumb(state.rootId);
         }
@@ -341,15 +346,6 @@
       if (!state.treeBuildTimer) state.treeBuildTimer = setTimeout(buildTree, state.treebox ? 1400 : 180);
     }
 
-    function applyStyleChange() {
-      ctx.persistSettings();
-      if (state.treebox && typeof state.treebox.setStyle === 'function') {
-        state.treebox.setStyle(buildStyle());
-      } else {
-        scheduleBuild(true);
-      }
-    }
-
     function bindEvents() {
       const treemapEl = $('#treemap');
       treemapEl.addEventListener('pointerenter', () => { state.pointerInTreemap = true; });
@@ -406,11 +402,14 @@
             { heading: node.name },
             { label: 'Zoom in', icon: 'zoom-in', disabled: !(item.children && item.children.length), action: () => ctx.selectDirectory(node.id) },
             { label: 'Zoom out', icon: 'zoom-out', disabled: !state.canZoomOut, action: () => state.treebox?.zoomOut() },
+            { label: 'Refresh folder', icon: 'refresh-cw', disabled: state.scanning, action: () => ctx.refreshSubtree(node.id) },
             { label: 'Scan folder as root', icon: 'scan-search', disabled: node.id === state.rootId, action: () => ctx.startScan(node.path) },
             { divider: true },
             { label: 'Reveal in file manager', icon: 'folder-search', disabled: remote, action: () => window.diskScope.reveal(node.path).catch((e) => ctx.showToast(e.message)) },
             { label: 'Open folder', icon: 'external-link', disabled: remote, action: () => window.diskScope.open(node.path).then((e) => { if (e) ctx.showToast(e); }) },
-            { label: 'Copy full path', icon: 'copy', action: () => ctx.copyPath(node.path) }
+            { label: 'Copy full path', icon: 'copy', action: () => ctx.copyPath(node.path) },
+            { divider: true },
+            { label: 'Delete folder permanently…', icon: 'trash-2', danger: true, disabled: node.id === state.rootId || state.scanning, action: () => ctx.promptDeleteItems([{ kind: 'dir', id: node.id, name: node.name, path: node.path, size: ctx.nodeSize(node), fullSize: node[ctx.metric()] || 0, logical: node.logical, physical: node.physical }]) }
           ]);
         }
       });
@@ -430,7 +429,6 @@
     return {
       scheduleBuild,
       buildTree,
-      applyStyleChange,
       renderBreadcrumb,
       updateScopeBadge,
       hideTooltip,

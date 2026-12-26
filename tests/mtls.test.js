@@ -202,6 +202,37 @@ test('RemoteAgentServer and RemoteScanClient run full scan, browse, largest-file
   const zipLargest = await client.getLargest(started.jobId, 'zip');
   assert.equal(zipLargest.length, 1);
   assert.equal(zipLargest[0].name, 'archive.zip');
+
+  // List direct files over mTLS
+  const direct = await client.listDirectoryFiles(fixture);
+  assert.equal(direct.files.length, 3);
+  assert.ok(direct.files.every((f) => f.modified > 0));
+
+  // Delete files/folders over mTLS and enforce rootJail protection
+  const delRes = await client.deletePaths([
+    path.join(fixture, 'report.TXT'),
+    path.join(fixture, 'empty')
+  ]);
+  assert.equal(delRes.deleted.length, 2);
+  assert.equal(delRes.failed.length, 0);
+  assert.equal(fs.existsSync(path.join(fixture, 'report.TXT')), false);
+
+  const blockedJail = await client.deletePaths([fixture]);
+  assert.equal(blockedJail.deleted.length, 0);
+  assert.equal(blockedJail.failed.length, 1);
+  const blockedOutside = await client.deletePaths([path.dirname(fixture)]);
+  assert.equal(blockedOutside.deleted.length, 0);
+  assert.equal(blockedOutside.failed.length, 1);
+
+  // Economical subtree refresh over mTLS picks up new files and updates active scan rankings
+  await fs.promises.writeFile(path.join(fixture, 'alpha', 'remote-new.dat'), Buffer.alloc(600, 7));
+  const subtree = await client.scanSubtree(path.join(fixture, 'alpha'));
+  assert.equal(subtree.missing, false);
+  assert.equal(subtree.nodes[0].logical, 760);
+  assert.equal(subtree.nodes[0].fileCount, 3);
+  const datLargest = await client.getLargest(started.jobId, 'dat');
+  assert.equal(datLargest.length, 1);
+  assert.equal(datLargest[0].name, 'remote-new.dat');
 });
 
 test('diskscope-agent CLI accepts interactive stdin key when --client is omitted and serves --bind', async (t) => {

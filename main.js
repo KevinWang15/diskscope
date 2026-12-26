@@ -1,6 +1,7 @@
 'use strict';
 
 const { app, BrowserWindow, ipcMain, dialog, shell, clipboard } = require('electron');
+const os = require('node:os');
 const path = require('node:path');
 const fs = require('node:fs');
 const { validTarget } = require('./src/core/filesystem');
@@ -99,7 +100,7 @@ function createWindow() {
 
 app.whenReady().then(() => {
   sessionManager = new SessionManager({
-    defaultDirectory: app.isPackaged ? path.dirname(app.getPath('exe')) : app.getAppPath(),
+    defaultDirectory: app.isPackaged ? os.homedir() : app.getAppPath(),
     version: app.getVersion(),
     screenshotMode: Boolean(screenshotPath),
     getMemoryUsage: () => app.getAppMetrics().reduce((sum, metric) => sum + (metric.memory.workingSetSize || 0), 0) * 1024
@@ -111,9 +112,12 @@ app.whenReady().then(() => {
 
   ipcMain.handle('dialog:choose-directory', (_event, current) => chooseDirectory(current));
   ipcMain.handle('fs:list-directory', (_event, directory) => sessionManager.listDirectory(directory));
+  ipcMain.handle('fs:list-files', (_event, directory) => sessionManager.listDirectoryFiles(directory));
+  ipcMain.handle('file:delete', (_event, paths) => sessionManager.deletePaths(paths));
   ipcMain.handle('scan:start', (_event, target, options) => sessionManager.startScan(target, options));
   ipcMain.handle('scan:cancel', (_event, jobId) => sessionManager.cancelScan(jobId));
   ipcMain.handle('scan:largest', (_event, jobId, extension) => sessionManager.getLargest(jobId, extension));
+  ipcMain.handle('scan:subtree', (_event, target, options) => sessionManager.scanSubtree(target, options));
   ipcMain.handle('app:initial-state', () => sessionManager.getInitialState());
   ipcMain.handle('app:metrics', () => sessionManager.getMetrics());
 

@@ -136,6 +136,14 @@ class RemoteScanClient extends EventEmitter {
     return this.request('fs:list', { directory });
   }
 
+  listDirectoryFiles(directory) {
+    return this.request('fs:list-files', { directory });
+  }
+
+  deletePaths(paths) {
+    return this.request('fs:delete', { paths }, 60000);
+  }
+
   startScan(directory, options = {}) {
     return this.request('scan:start', { directory, options }, 30000);
   }
@@ -146,6 +154,10 @@ class RemoteScanClient extends EventEmitter {
 
   getLargest(jobId, extension) {
     return this.request('scan:largest', { jobId, extension }, 15000);
+  }
+
+  scanSubtree(directory, options = {}) {
+    return this.request('scan:subtree', { directory, options }, 120000);
   }
 
   getMetrics() {

@@ -68,6 +68,14 @@ class SessionManager extends EventEmitter {
     return this.activeBackend.listDirectory(directory);
   }
 
+  listDirectoryFiles(directory) {
+    return this.activeBackend.listDirectoryFiles(directory);
+  }
+
+  deletePaths(paths) {
+    return this.activeBackend.deletePaths(paths);
+  }
+
   startScan(directory, options) {
     return this.activeBackend.startScan(directory, options);
   }
@@ -78,6 +86,10 @@ class SessionManager extends EventEmitter {
 
   getLargest(jobId, extension) {
     return this.activeBackend.getLargest(jobId, extension);
+  }
+
+  scanSubtree(directory, options) {
+    return this.activeBackend.scanSubtree(directory, options);
   }
 
   getMetrics() {

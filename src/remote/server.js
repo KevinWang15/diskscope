@@ -88,6 +88,15 @@ class RemoteAgentServer {
       } else if (op === 'fs:list') {
         const listed = await this.scanService.listDirectory(params.directory);
         reply(true, listed);
+      } else if (op === 'fs:list-files') {
+        const listed = await this.scanService.listDirectoryFiles(params.directory);
+        reply(true, listed);
+      } else if (op === 'fs:delete') {
+        const count = Array.isArray(params.paths) ? params.paths.length : 0;
+        this.onLog(`Deleting ${count} path${count === 1 ? '' : 's'}…`);
+        const result = await this.scanService.deletePaths(params.paths);
+        this.onLog(`Deleted ${result.deleted.length} path${result.deleted.length === 1 ? '' : 's'}${result.failed.length ? ` (${result.failed.length} failed)` : ''}`);
+        reply(true, result);
       } else if (op === 'scan:start') {
         this.onLog(`Scanning ${params.directory}`);
         const started = await this.scanService.startScan(params.directory, params.options || {});
@@ -98,6 +107,10 @@ class RemoteAgentServer {
       } else if (op === 'scan:largest') {
         const largest = await this.scanService.getLargest(params.jobId, params.extension);
         reply(true, largest);
+      } else if (op === 'scan:subtree') {
+        this.onLog(`Refreshing subtree ${params.directory}`);
+        const result = await this.scanService.scanSubtree(params.directory, params.options || {});
+        reply(true, result);
       } else if (op === 'metrics') {
         const metrics = await this.scanService.getMetrics();
         reply(true, metrics);

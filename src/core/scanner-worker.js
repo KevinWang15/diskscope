@@ -27,6 +27,14 @@ parentPort.on('message', (message) => {
     });
     return;
   }
+  if (message.type === 'prune') {
+    session.prunePaths(message.paths);
+    return;
+  }
+  if (message.type === 'replace-subtree') {
+    session.replaceSubtreeLargest(message.rootPath, message.largest, message.largestByExtension);
+    return;
+  }
   if (message.type === 'cancel') session.cancel();
 });
 

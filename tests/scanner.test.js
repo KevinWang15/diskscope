@@ -6,6 +6,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const { Worker } = require('node:worker_threads');
 const { extensionOf, allocatedSize, NodeFileSystem } = require('../src/core/filesystem');
+const { ScanService, DirectScanRunner } = require('../src/core/scan-service');
 
 const workerPath = path.join(__dirname, '..', 'src', 'core', 'scanner-worker.js');
 
@@ -114,9 +115,88 @@ test('a real scan aggregates files, descendants, and per-directory extensions', 
   assert.equal(root.extensions.find((group) => group.extension === 'txt').logical, 80);
   assert.equal(largest[0].logical, 160);
   assert.equal(largest.length, 5);
+  assert.ok(root.lastModified > 0);
+  assert.ok(typeof root.created === 'number' && root.created >= 0);
+  assert.ok(largest[0].modified > 0);
   assert.equal(extensionLargest.length, 1);
   assert.equal(extensionLargest[0].logical, 160);
   assert.equal(extensionLargest[0].extension, 'zip');
+});
+
+test('NodeFileSystem.listFiles returns direct files with timestamps and deduplicates hard links', async (t) => {
+  const fixture = await makeFixture();
+  t.after(() => fs.promises.rm(fixture, { recursive: true, force: true }));
+  const files = await new NodeFileSystem().listFiles(fixture);
+  assert.equal(files.length, 3);
+  const names = files.map((f) => f.name).sort();
+  assert.ok(names.includes('README'));
+  assert.ok(names.includes('report.TXT'));
+  assert.ok(names.includes('archive.zip') || names.includes('archive-hard-link.zip'));
+  assert.ok(files.every((f) => f.modified > 0 && typeof f.created === 'number'));
+});
+
+test('ScanService.deletePaths and scanSubtree update disk and active scan state cleanly', async (t) => {
+  const fixture = await makeFixture();
+  t.after(() => fs.promises.rm(fixture, { recursive: true, force: true }));
+
+  const filesystem = new NodeFileSystem();
+  const service = new ScanService({
+    filesystem,
+    runner: new DirectScanRunner(filesystem),
+    rootJail: fixture
+  });
+  t.after(() => service.dispose());
+
+  const completed = new Promise((resolve, reject) => {
+    service.on('scan:state', (st) => {
+      if (st.status === 'complete') resolve(st);
+      else if (st.status === 'error') reject(new Error(st.error));
+    });
+  });
+  const started = await service.startScan(fixture);
+  await completed;
+
+  // Delete one file and one folder (plus a nested path inside that folder to verify pruning)
+  const reportPath = path.join(fixture, 'report.TXT');
+  const emptyPath = path.join(fixture, 'empty');
+  const nestedInAlpha = path.join(fixture, 'alpha', 'nested');
+  const imageInNested = path.join(nestedInAlpha, 'image.png');
+  const del = await service.deletePaths([reportPath, emptyPath, nestedInAlpha, imageInNested]);
+  assert.equal(del.failed.length, 0);
+  assert.equal(del.deleted.length, 3);
+  assert.equal(fs.existsSync(reportPath), false);
+  assert.equal(fs.existsSync(emptyPath), false);
+  assert.equal(fs.existsSync(nestedInAlpha), false);
+
+  // Active scan's largest-by-extension must already be pruned for deleted .png
+  const pngLargest = await service.getLargest(started.jobId, 'png');
+  assert.equal(pngLargest.length, 0);
+
+  // Deleting the root jail itself or filesystem root is refused
+  const blockedJail = await service.deletePaths([fixture]);
+  assert.equal(blockedJail.deleted.length, 0);
+  assert.equal(blockedJail.failed.length, 1);
+  const blockedFsRoot = await service.deletePaths([path.parse(fixture).root]);
+  assert.equal(blockedFsRoot.deleted.length, 0);
+  assert.equal(blockedFsRoot.failed.length, 1);
+
+  // Add a new file inside alpha and run scanSubtree (economical subtree refresh)
+  const newFile = path.join(fixture, 'alpha', 'fresh.bin');
+  await fs.promises.writeFile(newFile, Buffer.alloc(512, 9));
+  const refreshed = await service.scanSubtree(path.join(fixture, 'alpha'));
+  assert.equal(refreshed.missing, false);
+  assert.equal(refreshed.nodes.length, 1);
+  assert.equal(refreshed.nodes[0].logical, 552);
+  assert.equal(refreshed.nodes[0].fileCount, 2);
+  assert.equal(refreshed.largest[0].name, 'fresh.bin');
+
+  const binLargest = await service.getLargest(started.jobId, 'bin');
+  assert.equal(binLargest.length, 1);
+  assert.equal(binLargest[0].name, 'fresh.bin');
+
+  // Refreshing a deleted folder reports missing: true
+  const missing = await service.scanSubtree(emptyPath);
+  assert.equal(missing.missing, true);
 });
 
 test('a cancelled scan sends no completed aggregate and exits quietly', async (t) => {

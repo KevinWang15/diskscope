@@ -119,7 +119,6 @@ function decodeConnectionBundle(input) {
     serverCertPem: derToPem(serverCertDer, 'CERTIFICATE'),
     x509,
     fingerprintBytes: expectedFp,
-    fingerprintBase64Url: parsed.fp,
     fingerprintHex: formatHexFingerprint(expectedFp),
     hostname: typeof parsed.n === 'string' && parsed.n.trim() ? parsed.n.trim() : parsed.h[0],
     platform: typeof parsed.os === 'string' ? parsed.os : 'unknown',

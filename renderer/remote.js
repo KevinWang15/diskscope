@@ -159,7 +159,7 @@
         ctx.showToast(`Connected to ${connection.hostname || connection.host} via ${connection.protocol}`, 2800);
         await ctx.applyBackendSession(initialState, connection);
       } catch (error) {
-        const message = String(error.message || error).replace(/^Error invoking remote method '[^']+': Error: /, '');
+        const message = F.stripIpcError(error);
         $('#connect-status-msg').textContent = message;
         $('#connect-status-msg').className = 'connect-status-msg error';
       } finally {
@@ -190,7 +190,7 @@
       if (!opening) return;
       const c = state.connection;
       popover.innerHTML = `
-        <div class="option-heading">
+        <div class="conn-popover-heading">
           <span>Remote mTLS Connection</span>
           <span class="remote-status-badge">Connected</span>
         </div>
@@ -239,7 +239,7 @@
         $('#remote-browse-up').disabled = !result.parent;
         renderBrowseList();
       } catch (error) {
-        const message = String(error.message || error).replace(/^Error invoking remote method '[^']+': Error: /, '');
+        const message = F.stripIpcError(error);
         $('#remote-browse-error').textContent = message;
         $('#remote-browse-list').innerHTML = `<div class="empty-list">${F.escapeHtml(message)}</div>`;
       }
