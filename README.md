@@ -1,33 +1,45 @@
 # DiskScope
 
-DiskScope is an English-language Electron desktop application for exploring disk usage on Windows, macOS, and Linux. It combines a sortable directory tree, a largest-files ranking, extension totals, and an interactive Treebox treemap. All processing is local; the renderer cannot access Node or the network.
+DiskScope is a fast, cross-platform Electron desktop disk space analyzer for Windows, macOS, and Linux. It links a sortable directory tree, a largest-files view, extension aggregates with a composition bar, and an interactive `@kevinwang15/treebox` treemap — in both **standalone local mode** and **TLS 1.3 mTLS client-server mode**.
 
-## Run and verify
+## Commands
 
-- `npm install` installs Electron, Treebox, Lucide, and the Windows screenshot helper.
-- `npm start` launches the application.
-- `npm run start:agent` launches the headless remote scanning agent (`diskscope-agent`).
-- `npm test` runs real filesystem-worker and TLS 1.3 mTLS client-server tests, including size aggregation, cancellation, certificate pinning, and root-jail enforcement.
-- `npm run test:ui` starts one development instance, verifies real scans and linked-view interactions through Chromium DevTools, and closes it. Set `DISKSCOPE_TEST_EXE` to a packaged executable to run the same check against a production build.
-- `npm run build` creates an unpacked production application under `dist/` without starting a watcher.
-- `npm run build:agent` bundles and builds a standalone Node SEA `diskscope-agent` binary under `dist/agent/` for GitHub Releases.
-- `npm run dist` creates the current platform's distributable packages. The `dist:win`, `dist:mac`, and `dist:linux` scripts select a platform explicitly; macOS installers must be produced on macOS.
-- `electron . --screenshot shots/now.png` starts normally in a non-focus-stealing window, draws 120 animation frames, saves a screenshot, and exits. On Windows the window is explicitly lowered behind other windows; this lowering is not applied on macOS or Linux.
+- `npm install` — install Electron, Treebox, Lucide, and build tools
+- `npm start` — launch the desktop application
+- `npm run start:agent` — launch the headless remote scanning agent (`diskscope-agent`)
+- `npm test` — run core scanner and TLS 1.3 mTLS test suites
+- `npm run test:ui` — run end-to-end Electron UI smoke tests (local + live remote mTLS) via Chromium DevTools
+- `npm run build` / `npm run dist` — build unpacked or distributable desktop packages (`dist:win`, `dist:mac`, `dist:linux`)
+- `npm run build:agent` — bundle and build a standalone Node SEA `diskscope-agent` binary under `dist/agent/`
+- `electron . --screenshot shots/now.png` — run in non-focus-stealing mode, wait for the initial scan to finish and settle, save a PNG screenshot, and exit
 
-Choose **Open** (or the quick-locations dropdown inside the path bar) to analyze a folder, **F5** to rescan, **Ctrl+.** to stop, **Ctrl+F** to filter folders or largest files, and **?** for the full keyboard and treemap controls reference. Drag the panel dividers to resize panes (double-click to reset). Click directory groups to zoom into the treemap, drag to zoom into a frame, use the wheel or Escape to zoom out, or use arrow keys and Enter on the focused canvas. Ctrl/Cmd-click and Shift+Enter open the active group, and right-clicking rows or treemap tiles opens contextual actions. Selecting an extension (from the list or composition bar) filters the directory tree, treemap, and largest-files view to matching files; clear the filter to restore all files. Pending filters show immediate busy feedback, and filters selected during a scan are queued until the scan finishes.
+## Usage
 
-## Client-Server Mode (mTLS)
+- **Open** (`Ctrl+O`) or use the quick-locations dropdown inside the path bar to scan a folder; **F5** rescans, **Ctrl+.** stops, **Ctrl+F** filters folders or largest files, and **?** opens the full shortcuts guide.
+- Drag panel dividers to resize panes (double-click to reset).
+- Click treemap directory tiles to zoom in, drag to frame an area, scroll or press **Esc** to zoom out, **Ctrl/Cmd-click** or **Shift+Enter** to open, and right-click rows or tiles for contextual actions.
+- Select any extension (in the list or stacked composition bar) to filter the directory tree, largest-files view, and treemap to matching files.
 
-Click **Connect** (`Ctrl+Shift+C`) in DiskScope to analyze another machine over mutual TLS 1.3:
+## Client-Server Mode (TLS 1.3 mTLS)
 
-1. DiskScope generates an ephemeral ECDSA P-256 client keypair in the main process (the private key never leaves your desktop) and displays your public **Client Key** (`dsk1_...`) alongside copyable download and run commands for `diskscope-agent`.
-2. On the remote machine, run `diskscope-agent --client <dsk1_...>` (or run `diskscope-agent` with no arguments to enter the Client Key interactively; optional flags include `--bind <ip>`, `--port <port>`, `--advertise <host>`, and `--root <dir>`).
-3. Paste the agent's printed `dsconn1:...` connection bundle (containing only public host/port/server-certificate info — no private secrets) back into DiskScope to establish a pinned TLS 1.3 mTLS session.
+Click **Connect** (`Ctrl+Shift+C`) to inspect a remote machine without copying any private key across machines:
 
-## Design
+1. DiskScope generates an ephemeral ECDSA P-256 client keypair inside Electron's main process (the private key never leaves your desktop) and displays its public **Client Key** (`dsk1_...`) along with OS-specific download and run commands.
+2. On the remote host, run `diskscope-agent --client <dsk1_...>` (or run `diskscope-agent` without `--client` to enter the key interactively; optional flags: `--bind <ip>`, `--port <port>`, `--advertise <host>`, `--root <dir>`, `--idle-timeout <min>`).
+3. Paste the agent's printed `dsconn1:...` connection bundle (containing only public host/port/server-certificate info) into DiskScope to establish a mutually pinned TLS 1.3 connection.
 
-Both standalone local mode and remote client-server mode share the same unified core: `src/core/filesystem.js`, `src/core/scanner-engine.js`, and `src/core/scan-service.js`. Desktop local mode runs scans via `WorkerScanRunner` (`src/core/scanner-worker.js`); the headless remote agent runs the same `ScanService` over `src/remote/server.js` via TLS 1.3 mTLS (`src/remote/mtls.js`, `src/remote/x509.js`, `src/remote/bundle.js`). `src/desktop/session-manager.js` switches seamlessly between local `ScanService` and `RemoteScanClient` behind one Electron IPC surface, keeping the renderer strictly sandboxed (`connect-src 'none'`).
+## Architecture
 
-DiskScope counts regular files, never follows symbolic links during traversal, and retains partial results when a descendant cannot be read. Logical sizes are byte lengths. Allocated sizes use block counts when supplied by the operating system and otherwise fall back to logical size. Native Windows compressed-size behavior, hard-link deduplication, ownership, and NTFS-specific accounting are documented limitations in `MECHANICS.md` and `mechanics.json`.
+Standalone local mode and remote client-server mode share one unified core:
 
-Treebox is loaded from the locally installed MIT-licensed package. Lucide supplies interface icons. No original WinDirStat artwork or executable resources are shipped.
+- `src/core/filesystem.js` — `FileSystem` boundary (`NodeFileSystem`, path/jail validation, subdirectory browsing, extension/allocated-size helpers)
+- `src/core/scanner-engine.js` — pure async bounded-concurrency scanner (deduplicates hard links & directory aliases by `(dev, ino)`, skips symlinks and cross-device mounts, streams batched directory summaries and top-100 rankings overall and per extension)
+- `src/core/scan-service.js` — unified `ScanService` contract run via `WorkerScanRunner` (`src/core/scanner-worker.js`) on desktop and `DirectScanRunner` in the single-file remote agent
+- `src/remote/` — zero-dependency X.509 v3 cert generator (`x509.js`), bundle/pin codecs (`bundle.js`), NDJSON framing (`protocol.js`), pinned TLS 1.3 mTLS transport (`mtls.js`), `RemoteAgentServer` (`server.js`), and `RemoteScanClient` (`client.js`)
+- `src/desktop/session-manager.js` & `main.js` — switches seamlessly between local `ScanService` and `RemoteScanClient` behind one Electron IPC interface while keeping the renderer strictly sandboxed (`connect-src 'none'`)
+- `src/agent/` — headless CLI/TUI (`cli.js`) and Node SEA executable builder (`build-sea.js`)
+- `renderer/` — zero-build desktop UI (`index.html`, `styles.css`, `format.js`, `treemap.js`, `views.js`, `remote.js`, `app.js`)
+
+## Credits
+
+Built with Electron, `@kevinwang15/treebox` (MIT), and Lucide icons.

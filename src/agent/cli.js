@@ -4,8 +4,9 @@
 const readline = require('node:readline');
 const { RemoteAgentServer } = require('../remote/server');
 const { decodeClientPin } = require('../remote/bundle');
+const { formatHostPort } = require('../remote/mtls');
 
-const VERSION = '1.0.0';
+const VERSION = require('../../package.json').version || '1.0.0';
 const USE_COLOR = Boolean(process.stdout.isTTY && !process.env.NO_COLOR);
 
 const style = {
@@ -91,10 +92,13 @@ async function promptForClientKey() {
     throw new Error('Missing --client <dsk1_...> flag. Run interactively in a TTY or pass --client.');
   }
 
+  const plainTitle = `  DiskScope Remote Agent  v${VERSION}  ·  TLS 1.3 mTLS`;
+  const boxWidth = Math.max(62, plainTitle.length + 4);
+  const pad = ' '.repeat(Math.max(0, boxWidth - plainTitle.length));
   console.log('');
-  console.log(style.cyan('┌──────────────────────────────────────────────────────────────┐'));
-  console.log(style.cyan('│') + style.bold('  DiskScope Remote Agent') + style.dim(`  v${VERSION}  ·  TLS 1.3 mTLS`) + '            ' + style.cyan('│'));
-  console.log(style.cyan('└──────────────────────────────────────────────────────────────┘'));
+  console.log(style.cyan(`┌${'─'.repeat(boxWidth)}┐`));
+  console.log(style.cyan('│') + style.bold('  DiskScope Remote Agent') + style.dim(`  v${VERSION}  ·  TLS 1.3 mTLS`) + pad + style.cyan('│'));
+  console.log(style.cyan(`└${'─'.repeat(boxWidth)}┘`));
   console.log(style.dim('  Open DiskScope on your desktop, click Connect, and paste the Client Key below.'));
   console.log('');
 
@@ -123,10 +127,10 @@ async function promptForClientKey() {
 function printReadyBanner(info) {
   const line = '─'.repeat(64);
   console.log('');
-  console.log(style.green(`● DiskScope Agent listening on ${info.bind}:${info.port}`));
+  console.log(style.green(`● DiskScope Agent listening on ${formatHostPort(info.bind, info.port)}`));
   console.log(style.dim(line));
   console.log(`  ${style.dim('Host:')}         ${style.bold(info.hostname)} ${style.dim(`(${info.platform})`)}`);
-  console.log(`  ${style.dim('Address(es):')}  ${info.hosts.map((h) => `${h}:${info.port}`).join(', ')}`);
+  console.log(`  ${style.dim('Address(es):')}  ${info.hosts.map((h) => formatHostPort(h, info.port)).join(', ')}`);
   console.log(`  ${style.dim('Security:')}     TLS 1.3 mTLS (pinned client + server certificates)`);
   console.log(`  ${style.dim('Client Key:')}   ${style.cyan(info.clientPin)}`);
   console.log(`  ${style.dim('Server FP:')}    ${style.dim(info.serverFingerprintHex.slice(0, 35) + '…')}`);

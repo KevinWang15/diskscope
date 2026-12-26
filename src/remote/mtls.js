@@ -20,6 +20,17 @@ function isLinkLocalIpv4(address) {
   return address.startsWith('169.254.');
 }
 
+function formatHostPort(host, port) {
+  return net.isIPv6(host) ? `[${host}]:${port}` : `${host}:${port}`;
+}
+
+function tuneSocket(socket) {
+  try {
+    socket.setNoDelay(true);
+    socket.setKeepAlive(true, 10000);
+  } catch { /* Ignore if already destroyed. */ }
+}
+
 /**
  * Selects reachable candidate host addresses to advertise in the connection bundle.
  */
@@ -109,6 +120,7 @@ function createMtlsServer({ identity, expectedClientFingerprintBytes, onAuthoriz
     {
       minVersion: 'TLSv1.3',
       maxVersion: 'TLSv1.3',
+      handshakeTimeout: 10000,
       key: identity.keyPem,
       cert: identity.certPem,
       requestCert: true,
@@ -123,6 +135,7 @@ function createMtlsServer({ identity, expectedClientFingerprintBytes, onAuthoriz
         socket.destroy();
         return;
       }
+      tuneSocket(socket);
       onAuthorizedConnection(socket, auth);
     }
   );
@@ -174,6 +187,7 @@ function connectSingleHost({ host, port, identity, serverCertPem, expectedServer
           throw new Error(socket.authorizationError || 'Server TLS certificate was not authorized.');
         }
         const auth = verifyPeerCertificate(socket, expectedServerFingerprintBytes, 'server');
+        tuneSocket(socket);
         finish(null, { socket, host, port, auth });
       } catch (error) {
         socket.destroy(error);
@@ -215,6 +229,7 @@ async function connectMtls({ hosts, port, identity, serverCertPem, expectedServe
 }
 
 module.exports = {
+  formatHostPort,
   detectAdvertiseHosts,
   verifyPeerCertificate,
   createMtlsServer,

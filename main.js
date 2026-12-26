@@ -39,18 +39,6 @@ async function chooseDirectory(current) {
   return result.canceled ? null : result.filePaths[0] || null;
 }
 
-function lowerScreenshotWindowOnWindows(window) {
-  if (process.platform !== 'win32') return;
-  try {
-    const koffi = require('koffi');
-    const user32 = koffi.load('user32.dll');
-    const setWindowPos = user32.func('bool SetWindowPos(void*, uintptr_t, int, int, int, int, uint32)');
-    setWindowPos(window.getNativeWindowHandle(), 1n, 0, 0, 0, 0, 0x4013);
-  } catch (error) {
-    console.warn('Could not lower the screenshot window:', error.message);
-  }
-}
-
 async function captureScreenshot() {
   if (screenshotCaptured || !mainWindow || mainWindow.isDestroyed()) return;
   screenshotCaptured = true;
@@ -97,10 +85,7 @@ function createWindow() {
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   mainWindow.once('ready-to-show', () => {
     if (!screenshotMode) mainWindow.show();
-    else {
-      mainWindow.showInactive();
-      lowerScreenshotWindowOnWindows(mainWindow);
-    }
+    else mainWindow.showInactive();
   });
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', (event, url) => {

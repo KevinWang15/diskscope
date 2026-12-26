@@ -27,21 +27,25 @@ function collectModules(entry) {
   const relRequirePattern = /require\(\s*(['"])(\.\.?\/[^'"]+)\1\s*\)/g;
 
   function visit(absPath) {
-    const resolved = absPath.endsWith('.js') ? absPath : `${absPath}.js`;
+    const resolved = (absPath.endsWith('.js') || absPath.endsWith('.json')) ? absPath : `${absPath}.js`;
     if (modules.has(resolved)) return;
     let source = fs.readFileSync(resolved, 'utf8');
+    const moduleId = path.relative(repoRoot, resolved).replace(/\\/g, '/');
+    if (resolved.endsWith('.json')) {
+      modules.set(resolved, { id: moduleId, source: `module.exports = ${source.trim()};` });
+      return;
+    }
     if (source.startsWith('#!')) source = source.replace(/^#![^\n]*\n/, '');
 
     const deps = new Map();
     source = source.replace(relRequirePattern, (full, _quote, spec) => {
       const target = path.resolve(path.dirname(resolved), spec);
-      const targetFile = target.endsWith('.js') ? target : `${target}.js`;
+      const targetFile = (target.endsWith('.js') || target.endsWith('.json')) ? target : `${target}.js`;
       const targetId = path.relative(repoRoot, targetFile).replace(/\\/g, '/');
       deps.set(spec, targetFile);
       return `__ds_require(${JSON.stringify(targetId)})`;
     });
 
-    const moduleId = path.relative(repoRoot, resolved).replace(/\\/g, '/');
     modules.set(resolved, { id: moduleId, source });
     for (const depFile of deps.values()) visit(depFile);
   }

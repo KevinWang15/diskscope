@@ -27,6 +27,5 @@ contextBridge.exposeInMainWorld('diskScope', {
   notifyScreenshotReady: () => ipcRenderer.send('screenshot:ready'),
   onScanBatch: (callback) => subscribe('scan:batch', callback),
   onScanState: (callback) => subscribe('scan:state', callback),
-  onConnectionState: (callback) => subscribe('connection:state', callback),
-  onCommand: (callback) => subscribe('app:command', callback)
+  onConnectionState: (callback) => subscribe('connection:state', callback)
 });

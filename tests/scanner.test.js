@@ -5,9 +5,9 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const fs = require('node:fs');
 const { Worker } = require('node:worker_threads');
-const { extensionOf, allocatedSize, NodeFileSystem } = require('../filesystem');
+const { extensionOf, allocatedSize, NodeFileSystem } = require('../src/core/filesystem');
 
-const workerPath = path.join(__dirname, '..', 'scanner-worker.js');
+const workerPath = path.join(__dirname, '..', 'src', 'core', 'scanner-worker.js');
 
 function runScan(rootPath, options = {}) {
   return new Promise((resolve, reject) => {

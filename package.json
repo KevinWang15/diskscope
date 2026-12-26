@@ -24,12 +24,12 @@
   },
   "dependencies": {
     "@kevinwang15/treebox": "^0.6.0",
-    "koffi": "^2.15.0",
     "lucide": "^0.468.0"
   },
   "devDependencies": {
     "electron": "^39.2.4",
-    "electron-builder": "^26.0.12"
+    "electron-builder": "^26.0.12",
+    "postject": "^1.0.0-alpha.6"
   },
   "build": {
     "appId": "app.diskscope.desktop",
@@ -41,13 +41,9 @@
     "files": [
       "main.js",
       "preload.js",
-      "filesystem.js",
-      "scanner-worker.js",
       "src/**/*",
       "renderer/**/*",
-      "assets/icon.png",
-      "MECHANICS.md",
-      "mechanics.json"
+      "assets/icon.png"
     ],
     "win": {
       "icon": "assets/icon.png",
