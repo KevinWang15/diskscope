@@ -3,19 +3,40 @@
 (() => {
   const $ = (selector) => document.querySelector(selector);
   const EMPTY_EXTENSION = '(no extension)';
-  const ROW_HEIGHT = 24;
+  const ROW_HEIGHT = 28;
+  const RESTING_TILE_OPACITY = 0.82;
+  const STORAGE_SETTINGS_KEY = 'diskscope.settings.v2';
+  const STORAGE_LAYOUT_KEY = 'diskscope.layout.v2';
+  const STORAGE_RECENTS_KEY = 'diskscope.recents.v1';
+  const DEFAULT_SETTINGS = {
+    logical: false,
+    labels: true,
+    frames: false,
+    showParts: true,
+    skipSingleChild: true,
+    rounded: true,
+    maxDepth: 6
+  };
   const METRIC = () => state.settings.logical ? 'logical' : 'physical';
+
   const state = {
     jobId: null,
     scanning: false,
+    scanStartedAt: 0,
+    lastScanDurationMs: null,
     directory: '',
+    home: '',
+    roots: [],
+    recents: [],
     nodes: new Map(),
     nodePaths: new Map(),
     rootId: null,
     expanded: new Set(),
     selectedId: null,
+    selectedLargestPath: null,
     extensions: new Map(),
     sortedExtensions: [],
+    subtreeExtensions: new Map(),
     highlightExtension: null,
     highlightTotals: null,
     pendingExtension: null,
@@ -29,46 +50,105 @@
     largestLoading: null,
     sortKey: 'percentage',
     sortAscending: false,
+    largestSortKey: 'logical',
+    largestSortAscending: false,
+    extSortKey: 'bytes',
+    extSortAscending: false,
+    treeQuery: '',
+    extensionQuery: '',
     progress: { totalLogical: 0, totalPhysical: 0, totalFiles: 0, totalDirectories: 0, totalErrors: 0 },
     visibleRows: [],
     treebox: null,
     treeItems: new Map(),
     activeTreeNodeId: null,
+    canZoomOut: false,
     hoverItem: null,
+    pointerInTreemap: false,
+    pointerDragging: false,
+    pointerPos: { x: 0, y: 0 },
     treeBuildTimer: null,
     treeDirty: false,
     uiTimer: null,
-    settings: { logical: false, labels: true, frames: false, maxDepth: 6 },
+    settings: { ...DEFAULT_SETTINGS },
     screenshotMode: false
   };
 
   const extensionDescriptions = {
     '(no extension)': 'Files without an extension',
     exe: 'Executable application', dll: 'Dynamic Link Library', msi: 'Windows Installer package',
-    zip: 'Compressed archive', rar: 'Compressed archive', '7z': 'Compressed archive', gz: 'Gzip compressed data',
-    js: 'JavaScript source', mjs: 'JavaScript module', cjs: 'CommonJS module', ts: 'TypeScript source',
-    json: 'JSON data', map: 'Source map', html: 'HTML document', css: 'Cascading Style Sheets',
-    png: 'PNG image', jpg: 'JPEG image', jpeg: 'JPEG image', gif: 'GIF image', svg: 'Vector image', ico: 'Icon image', webp: 'WebP image',
-    mp3: 'Audio file', wav: 'Audio file', flac: 'Lossless audio', mp4: 'Video file', mov: 'Video file', mkv: 'Video file',
-    pdf: 'PDF document', doc: 'Word document', docx: 'Word document', txt: 'Plain text', md: 'Markdown document',
-    log: 'Log file', tmp: 'Temporary file', pak: 'Packed data', bin: 'Binary data', dat: 'Data file',
-    node: 'Native Node module', so: 'Shared library', dylib: 'macOS dynamic library', app: 'macOS application',
-    jar: 'Java archive', class: 'Java class', java: 'Java source', py: 'Python source', pyc: 'Compiled Python',
-    rs: 'Rust source', cpp: 'C++ source', c: 'C source', h: 'C/C++ header', cs: 'C# source',
-    xml: 'XML document', yml: 'YAML document', yaml: 'YAML document', toml: 'TOML configuration',
+    app: 'macOS application', dmg: 'macOS disk image', pkg: 'Installer package',
+    deb: 'Debian package', rpm: 'RPM package', appimage: 'Linux AppImage',
+    zip: 'ZIP archive', rar: 'RAR archive', '7z': '7-Zip archive', gz: 'Gzip archive',
+    tar: 'TAR archive', bz2: 'Bzip2 archive', xz: 'XZ archive', zst: 'Zstandard archive',
+    iso: 'Disk image', asar: 'Electron archive',
+    js: 'JavaScript source', mjs: 'JavaScript module', cjs: 'CommonJS module',
+    jsx: 'JavaScript JSX', ts: 'TypeScript source', tsx: 'TypeScript TSX',
+    vue: 'Vue component', svelte: 'Svelte component', wasm: 'WebAssembly binary',
+    json: 'JSON data', map: 'Source map', html: 'HTML document', htm: 'HTML document',
+    css: 'Stylesheet', scss: 'Sass stylesheet', less: 'Less stylesheet',
+    png: 'PNG image', jpg: 'JPEG image', jpeg: 'JPEG image', gif: 'GIF image',
+    svg: 'Vector image', ico: 'Icon image', icns: 'macOS icon', webp: 'WebP image',
+    avif: 'AVIF image', heic: 'HEIC image', bmp: 'Bitmap image', tiff: 'TIFF image',
+    mp3: 'MP3 audio', wav: 'WAV audio', flac: 'Lossless audio', ogg: 'Ogg audio',
+    m4a: 'AAC audio', aac: 'AAC audio', mp4: 'MP4 video', mov: 'QuickTime video',
+    mkv: 'Matroska video', webm: 'WebM video', avi: 'AVI video',
+    pdf: 'PDF document', doc: 'Word document', docx: 'Word document',
+    xlsx: 'Excel spreadsheet', pptx: 'PowerPoint deck', epub: 'EPUB e-book',
+    txt: 'Plain text', md: 'Markdown document', rtf: 'Rich Text document',
+    csv: 'CSV table', parquet: 'Parquet dataset',
+    log: 'Log file', tmp: 'Temporary file', bak: 'Backup file', cache: 'Cache file',
+    pak: 'Packed resource', bin: 'Binary data', dat: 'Data file', db: 'Database file',
+    sqlite: 'SQLite database', sql: 'SQL script', pdb: 'Debug symbols',
+    node: 'Native Node addon', so: 'Shared library', dylib: 'Dynamic library',
+    a: 'Static library', lib: 'Library archive', o: 'Object file', obj: 'Object file',
+    jar: 'Java archive', class: 'Java bytecode', java: 'Java source',
+    py: 'Python source', pyc: 'Compiled Python', go: 'Go source', rb: 'Ruby source',
+    php: 'PHP source', swift: 'Swift source', kt: 'Kotlin source',
+    rs: 'Rust source', cpp: 'C++ source', cc: 'C++ source', c: 'C source',
+    h: 'C/C++ header', hpp: 'C++ header', cs: 'C# source',
+    sh: 'Shell script', bat: 'Batch script', ps1: 'PowerShell script',
+    xml: 'XML document', yml: 'YAML config', yaml: 'YAML config', toml: 'TOML config',
+    ini: 'INI config', env: 'Environment config', lock: 'Lockfile',
+    pem: 'Certificate / key', crt: 'Certificate', key: 'Private key',
     woff: 'Web font', woff2: 'Web font', ttf: 'TrueType font', otf: 'OpenType font'
   };
-  const palette = ['#6298d4', '#58b788', '#d47b62', '#d3b152', '#a47ccc', '#4db4bd', '#dd78a0', '#879cd7', '#cf8d4d', '#79b867', '#c66e70', '#8e9eaa'];
+
+  // Curated dark-mode jewel tones: rich contrast for crisp white labels.
+  const palette = [
+    '#4c94d4', '#3da682', '#d26e5a', '#cfa445', '#956cc9', '#3ba3b0',
+    '#cf6693', '#6d82cc', '#c97e42', '#64a95e', '#c25b66', '#72899e'
+  ];
   const preferredColors = {
-    zip: '#d75f58', rar: '#d75f58', '7z': '#d75f58', gz: '#d75f58',
-    js: '#ddb94f', mjs: '#ddb94f', cjs: '#ddb94f', ts: '#4f9ed5', json: '#a2b66a', map: '#7b8794',
-    png: '#66af79', jpg: '#66af79', jpeg: '#66af79', gif: '#66af79', webp: '#66af79', svg: '#b687d1',
-    exe: '#d87858', dll: '#9f7cba', node: '#ae8588', so: '#ae8588', dylib: '#ae8588',
-    md: '#6e9dcc', txt: '#87a2b7', pdf: '#cf6262', html: '#d57f54', css: '#678ed0'
+    '(no extension)': '#4a8ec9',
+    zip: '#cf5a55', rar: '#cf5a55', '7z': '#cf5a55', gz: '#c96254', tar: '#c66a4e', asar: '#5a82c9',
+    js: '#d4ac3f', mjs: '#d4ac3f', cjs: '#caa23b', jsx: '#d89d3e',
+    ts: '#4396d4', tsx: '#4b8fd4', json: '#89aa52', map: '#69788a',
+    png: '#4fa86e', jpg: '#4fa86e', jpeg: '#4fa86e', gif: '#50a67e', webp: '#4ba486', svg: '#a472c9',
+    exe: '#d26d4f', dll: '#8f6db8', node: '#b8687f', so: '#a96a88', dylib: '#a96a88', pdb: '#65a365',
+    pak: '#5d8199', bin: '#647d96', dat: '#c46c91', wasm: '#7c6cd1',
+    md: '#5893c9', txt: '#6e8ea8', pdf: '#cb5656', html: '#d17347', css: '#5280cf',
+    mp4: '#c45e8e', mov: '#c45e8e', mkv: '#b85a8a', mp3: '#4aa6a6', wav: '#4aa6a6'
   };
 
+  function loadStorage(key, fallback) {
+    try {
+      const raw = window.localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  function saveStorage(key, value) {
+    try {
+      window.localStorage.setItem(key, JSON.stringify(value));
+    } catch { /* Ignore storage quota or sandbox restrictions. */ }
+  }
+
   function escapeHtml(value) {
-    return String(value).replace(/[&<>"']/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character]));
+    return String(value).replace(/[&<>"']/g, (character) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[character]));
   }
 
   function formatBytes(value, precise = false) {
@@ -88,8 +168,19 @@
     return `${(Math.max(0, value || 0) * 100).toFixed(value > 0 && value < 0.001 ? 2 : 1)}%`;
   }
 
+  function formatDuration(ms) {
+    if (!Number.isFinite(ms) || ms < 0) return '';
+    if (ms < 1000) return `${Math.max(1, Math.round(ms))} ms`;
+    return `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)} s`;
+  }
+
   function displayExtension(extension) {
     return extension === EMPTY_EXTENSION ? '(none)' : `.${extension}`;
+  }
+
+  function descriptionForExtension(extension) {
+    if (extensionDescriptions[extension]) return extensionDescriptions[extension];
+    return `${extension.toUpperCase()} files`;
   }
 
   function hashText(text) {
@@ -110,8 +201,6 @@
     return { r: (number >> 16) & 255, g: (number >> 8) & 255, b: number & 255 };
   }
 
-  const RESTING_TILE_OPACITY = .82;
-
   function colorString(color, alpha = 1) {
     return `rgba(${Math.round(color.r)}, ${Math.round(color.g)}, ${Math.round(color.b)}, ${alpha})`;
   }
@@ -120,28 +209,50 @@
     const color = parseHex(hex);
     const target = amount >= 0 ? 255 : 0;
     const fraction = Math.abs(amount);
-    return colorString({ r: color.r + (target - color.r) * fraction, g: color.g + (target - color.g) * fraction, b: color.b + (target - color.b) * fraction }, alpha);
+    return colorString({
+      r: color.r + (target - color.r) * fraction,
+      g: color.g + (target - color.g) * fraction,
+      b: color.b + (target - color.b) * fraction
+    }, alpha);
   }
 
   function dimColor(hex, alpha) {
     const color = parseHex(hex);
-    return colorString({ r: 32 + color.r * .15, g: 38 + color.g * .15, b: 45 + color.b * .15 }, alpha);
+    return colorString({ r: 24 + color.r * 0.14, g: 30 + color.g * 0.14, b: 38 + color.b * 0.14 }, alpha);
+  }
+
+  function createTileGradient(ctx, bounds, base, selected, alpha) {
+    const gradient = ctx.createLinearGradient(bounds.x0, bounds.y1, bounds.x0, bounds.y0);
+    gradient.addColorStop(0, adjustColor(base, selected ? 0.16 : -0.24, alpha));
+    gradient.addColorStop(0.55, adjustColor(base, selected ? 0.30 : -0.02, alpha));
+    gradient.addColorStop(1, adjustColor(base, selected ? 0.46 : 0.14, alpha));
+    return gradient;
   }
 
   function paintItem({ ctx, hovering, item, bounds }) {
-    const base = item.kind === 'extension'
-      ? colorForExtension(item.extension)
-      : palette[hashText(`${item.nodeId}:${item.text}`) % palette.length];
+    let base;
+    if (item.kind === 'extension') {
+      base = colorForExtension(item.extension);
+    } else if (state.highlightExtension) {
+      base = colorForExtension(state.highlightExtension);
+    } else if (item.dominantExtension && item.dominantExtension !== EMPTY_EXTENSION) {
+      base = colorForExtension(item.dominantExtension);
+    } else {
+      base = palette[hashText(`${item.nodeId}:${item.name || item.text}`) % palette.length];
+    }
     const selected = item.kind === 'extension' && item.extension === state.highlightExtension;
-    // Treebox paints labels separately, so the fill can stay translucent at rest.
+    // Treebox paints labels separately, so the fill stays subtly translucent at rest.
     const alpha = selected || hovering ? 1 : RESTING_TILE_OPACITY;
     const dimmed = state.highlightExtension && item.kind === 'extension' && !selected;
     if (dimmed) return dimColor(base, alpha);
-    const gradient = ctx.createLinearGradient(bounds.x0, bounds.y1, bounds.x0, bounds.y0);
-    gradient.addColorStop(0, adjustColor(base, selected ? .32 : -.22, alpha));
-    gradient.addColorStop(.55, adjustColor(base, selected ? .52 : .04, alpha));
-    gradient.addColorStop(1, adjustColor(base, selected ? .72 : .26, alpha));
-    return gradient;
+    return createTileGradient(ctx, bounds, base, selected, alpha);
+  }
+
+  function paintPart({ ctx, hovering, bounds, part }) {
+    const base = part.extension ? colorForExtension(part.extension) : '#556577';
+    const selected = Boolean(part.extension && part.extension === state.highlightExtension);
+    const alpha = selected || hovering ? 1 : RESTING_TILE_OPACITY;
+    return createTileGradient(ctx, bounds, base, selected, alpha);
   }
 
   function nodeMetric(node, metric) {
@@ -179,12 +290,23 @@
     return state.nodes.get(state.selectedId) || null;
   }
 
-  function showToast(message, duration = 4000) {
+  function showToast(message, duration = 3600) {
     const toast = $('#toast');
     toast.textContent = message;
     toast.classList.remove('hidden');
     clearTimeout(showToast.timer);
     showToast.timer = setTimeout(() => toast.classList.add('hidden'), duration);
+  }
+
+  async function copyPath(text, label = 'Path') {
+    if (!text) return;
+    try {
+      if (window.diskScope.copyText) await window.diskScope.copyText(text);
+      else if (navigator.clipboard) await navigator.clipboard.writeText(text);
+      showToast(`${label} copied to clipboard`, 1800);
+    } catch {
+      showToast('Could not copy to clipboard', 2500);
+    }
   }
 
   function refreshIcons() {
@@ -202,13 +324,32 @@
     return state.sortAscending ? difference : -difference;
   }
 
+  function computeTreeSearchMatches() {
+    const query = state.treeQuery.trim().toLowerCase();
+    if (!query) return null;
+    const included = new Set();
+    for (const node of state.nodes.values()) {
+      if (state.highlightTotals && node.id !== state.rootId && nodeFileCount(node) === 0) continue;
+      if (node.name.toLowerCase().includes(query) || node.path.toLowerCase().includes(query)) {
+        let cursor = node;
+        while (cursor && !included.has(cursor.id)) {
+          included.add(cursor.id);
+          cursor = state.nodes.get(cursor.parentId);
+        }
+      }
+    }
+    return included;
+  }
+
   function flattenDirectories() {
     const rows = [];
+    const searchMatches = computeTreeSearchMatches();
     function visit(id) {
       const node = state.nodes.get(id);
       if (!node || (state.highlightTotals && id !== state.rootId && nodeFileCount(node) === 0)) return;
+      if (searchMatches && !searchMatches.has(id)) return;
       rows.push(node);
-      if (!state.expanded.has(id)) return;
+      if (!searchMatches && !state.expanded.has(id)) return;
       const children = visibleChildren(node).sort(compareNodes);
       for (const child of children) visit(child.id);
     }
@@ -222,42 +363,76 @@
     const rows = flattenDirectories();
     const scroll = $('#directory-scroll');
     const spacer = $('#directory-spacer');
+    const container = $('#directory-rows');
+    const queryActive = Boolean(state.treeQuery.trim());
+    if (!rows.length && queryActive && state.rootId !== null) {
+      spacer.style.height = '120px';
+      container.innerHTML = `<div class="empty-list">No folders match “${escapeHtml(state.treeQuery.trim())}”.</div>`;
+      updateSortMarks();
+      return;
+    }
     spacer.style.height = `${rows.length * ROW_HEIGHT}px`;
     const first = Math.max(0, Math.floor(scroll.scrollTop / ROW_HEIGHT) - 8);
     const last = Math.min(rows.length, Math.ceil((scroll.scrollTop + scroll.clientHeight) / ROW_HEIGHT) + 8);
+    const root = state.nodes.get(state.rootId);
+    const filterColor = state.highlightExtension ? colorForExtension(state.highlightExtension) : null;
     const html = [];
     for (let index = first; index < last; index += 1) {
       const node = rows[index];
       const hasChildren = visibleChildren(node).length > 0;
-      const expanded = state.expanded.has(node.id);
+      const expanded = queryActive || state.expanded.has(node.id);
       const parent = state.nodes.get(node.parentId);
-      const root = state.nodes.get(state.rootId);
       const physical = nodeMetric(node, 'physical');
       const logical = nodeMetric(node, 'logical');
       const percentage = parent ? nodeSize(node) / Math.max(1, nodeSize(parent)) : 1;
       const rootPercentage = root?.complete ? nodeSize(node) / Math.max(1, nodeSize(root)) : null;
-      html.push(`<div class="directory-row${node.id === state.selectedId ? ' selected' : ''}${node.error ? ' partial' : ''}" data-id="${node.id}" style="top:${index * ROW_HEIGHT}px;position:absolute;left:0;right:0" title="${escapeHtml(directoryTooltip(node))}">
+      const isRoot = node.id === state.rootId;
+      const isMuted = Boolean(node.aliasOf || node.mounted);
+      const barEmpty = percentage <= 0;
+      const barStyle = barEmpty
+        ? 'width:0%'
+        : filterColor
+          ? `width:${Math.min(100, percentage * 100).toFixed(2)}%;background:${filterColor}`
+          : `width:${Math.min(100, percentage * 100).toFixed(2)}%`;
+      const rowBadge = node.mounted
+        ? '<span class="row-tag">mount</span>'
+        : node.aliasOf ? '<span class="row-tag">alias</span>' : '';
+      html.push(`<div class="directory-row${node.id === state.selectedId ? ' selected' : ''}${isRoot ? ' root-row' : ''}${node.error ? ' partial' : ''}${isMuted ? ' muted-row' : ''}" data-id="${node.id}" style="top:${index * ROW_HEIGHT}px;position:absolute;left:0;right:0" title="${escapeHtml(directoryTooltip(node))}">
         <span class="tree-name" style="--indent:${node.depth}">
           <button class="tree-toggle${hasChildren ? '' : ' placeholder'}" data-toggle="${node.id}" tabindex="-1" aria-label="${expanded ? 'Collapse' : 'Expand'} ${escapeHtml(node.name)}"><i data-lucide="chevron-${expanded ? 'down' : 'right'}"></i></button>
-          <i data-lucide="${hasChildren ? (expanded ? 'folder-open' : 'folder') : 'folder'}"></i>
-          <span class="name-label">${escapeHtml(node.name)}</span>${node.error ? `<span class="error-mark" role="img" aria-label="${escapeHtml(node.error)}" title="${escapeHtml(node.error)}"><i data-lucide="triangle-alert"></i></span>` : ''}
+          <i data-lucide="${isRoot ? 'hard-drive' : (hasChildren && expanded ? 'folder-open' : 'folder')}"></i>
+          <span class="name-label">${escapeHtml(node.name)}</span>${rowBadge}${node.error ? `<span class="error-mark" role="img" aria-label="${escapeHtml(node.error)}" title="${escapeHtml(node.error)}"><i data-lucide="triangle-alert"></i></span>` : ''}
         </span>
-        <span><span class="proportion-track"><span class="proportion-fill" style="width:${Math.min(100, percentage * 100).toFixed(2)}%"></span></span></span>
-        <span>${rootPercentage === null ? '…' : formatPercent(rootPercentage)}</span>
-        <span title="${formatNumber(physical)} bytes">${formatBytes(physical)}${node.complete ? '' : '…'}</span>
-        <span title="${formatNumber(logical)} bytes">${formatBytes(logical)}${node.complete ? '' : '…'}</span>
-        <span>${node.complete ? formatNumber(nodeFileCount(node)) : '…'}</span>
+        <span><span class="proportion-track"><span class="proportion-fill${barEmpty ? ' is-empty' : ''}" style="${barStyle}"></span></span></span>
+        <span class="num-col">${rootPercentage === null ? '…' : formatPercent(rootPercentage)}</span>
+        <span class="num-col" title="${formatNumber(physical)} bytes">${formatBytes(physical)}${node.complete ? '' : '…'}</span>
+        <span class="num-col dim-col" title="${formatNumber(logical)} bytes">${formatBytes(logical)}${node.complete ? '' : '…'}</span>
+        <span class="num-col dim-col">${node.complete ? formatNumber(nodeFileCount(node)) : '…'}</span>
       </div>`);
     }
-    $('#directory-rows').innerHTML = html.join('');
+    container.innerHTML = html.join('');
     refreshIcons();
     updateSortMarks();
   }
 
   function updateSortMarks() {
     document.querySelectorAll('[data-sort]').forEach((button) => {
+      const active = button.dataset.sort === state.sortKey;
+      button.classList.toggle('active-sort', active);
       const marker = button.querySelector('.sortmark');
-      if (marker) marker.textContent = button.dataset.sort === state.sortKey ? (state.sortAscending ? '▲' : '▼') : '';
+      if (marker) marker.textContent = active ? (state.sortAscending ? '▲' : '▼') : '';
+    });
+    document.querySelectorAll('[data-largest-sort]').forEach((button) => {
+      const active = button.dataset.largestSort === state.largestSortKey;
+      button.classList.toggle('active-sort', active);
+      const marker = button.querySelector('.sortmark');
+      if (marker) marker.textContent = active ? (state.largestSortAscending ? '▲' : '▼') : '';
+    });
+    document.querySelectorAll('[data-ext-sort]').forEach((button) => {
+      const active = button.dataset.extSort === state.extSortKey;
+      button.classList.toggle('active-sort', active);
+      const marker = button.querySelector('.sortmark');
+      if (marker) marker.textContent = active ? (state.extSortAscending ? '▲' : '▼') : '';
     });
   }
 
@@ -279,50 +454,151 @@
     }
   }
 
+  function filteredExtensionsList() {
+    const query = state.extensionQuery.trim().toLowerCase();
+    if (!query) return state.sortedExtensions;
+    return state.sortedExtensions.filter((group) =>
+      group.extension.toLowerCase().includes(query)
+      || displayExtension(group.extension).toLowerCase().includes(query)
+      || descriptionForExtension(group.extension).toLowerCase().includes(query)
+    );
+  }
+
+  function renderCompositionBar(total) {
+    const bar = $('#extension-bar');
+    if (!bar) return;
+    if (!state.sortedExtensions.length || total <= 0) {
+      bar.innerHTML = '';
+      return;
+    }
+    const metric = METRIC();
+    const bySize = [...state.extensions.values()]
+      .filter((group) => (group[metric] || 0) > 0)
+      .sort((a, b) => (b[metric] || 0) - (a[metric] || 0));
+    const top = bySize.slice(0, 8);
+    let shownWeight = 0;
+    const segments = [];
+    for (const group of top) {
+      const value = group[metric] || 0;
+      const pct = (value / total) * 100;
+      if (pct < 0.8 && segments.length >= 4) break;
+      shownWeight += value;
+      const active = group.extension === state.highlightExtension;
+      const dimmed = Boolean(state.highlightExtension && !active);
+      segments.push(`<button type="button" class="composition-seg${active ? ' active' : ''}${dimmed ? ' dimmed' : ''}" data-bar-ext="${escapeHtml(group.extension)}" style="flex:${value};background:${colorForExtension(group.extension)}" title="${escapeHtml(displayExtension(group.extension))} · ${formatBytes(value)} (${formatPercent(value / total)}) — click to filter" aria-label="Filter ${escapeHtml(displayExtension(group.extension))}"></button>`);
+    }
+    const remainder = Math.max(0, total - shownWeight);
+    if (remainder > 0 && bySize.length > segments.length) {
+      const dimmed = Boolean(state.highlightExtension);
+      segments.push(`<span class="composition-seg${dimmed ? ' dimmed' : ''}" style="flex:${remainder};background:#455365" title="Other file types · ${formatBytes(remainder)} (${formatPercent(remainder / total)})"></span>`);
+    }
+    bar.innerHTML = segments.join('');
+  }
+
   function renderExtensions() {
-    const rows = state.sortedExtensions;
+    const total = [...state.extensions.values()].reduce((sum, group) => sum + (group[METRIC()] || 0), 0);
+    renderCompositionBar(total);
+
+    const rows = filteredExtensionsList();
     const scroll = $('#extension-scroll');
     const top = scroll.scrollTop;
     const entire = $('#extension-rows');
     entire.style.position = 'relative';
-    entire.style.height = `${rows.length * ROW_HEIGHT}px`;
     entire.setAttribute('aria-busy', String(state.filtering));
-    const first = Math.max(0, Math.floor(top / ROW_HEIGHT) - 5);
-    const last = Math.min(rows.length, Math.ceil((top + scroll.clientHeight) / ROW_HEIGHT) + 5);
-    const total = [...state.extensions.values()].reduce((sum, group) => sum + (group[METRIC()] || 0), 0);
-    const html = [];
-    for (let index = first; index < last; index += 1) {
-      const group = rows[index];
-      const selected = group.extension === state.highlightExtension || group.extension === state.pendingExtension;
-      const pending = group.extension === state.pendingExtension;
-      html.push(`<div class="extension-row${selected ? ' selected' : ''}${pending ? ' pending' : ''}" data-extension="${escapeHtml(group.extension)}" style="top:${index * ROW_HEIGHT}px;position:absolute;left:0;right:0" role="button" tabindex="0" aria-pressed="${selected}" aria-busy="${pending}" aria-label="Filter ${escapeHtml(displayExtension(group.extension))} files" title="${escapeHtml(extensionDescriptions[group.extension] || `${group.extension.toUpperCase()} files`)}">
-        <span>${escapeHtml(displayExtension(group.extension))}</span>
-        <span><span class="color-swatch" style="background:${colorForExtension(group.extension)}"></span></span>
-        <span>${escapeHtml(extensionDescriptions[group.extension] || `${group.extension.toUpperCase()} files`)}</span>
-        <span title="${formatNumber(group[METRIC()])} bytes">${formatBytes(group[METRIC()])}</span>
-        <span>${formatPercent(group[METRIC()] / Math.max(1, total))}</span>
-      </div>`);
+
+    if (!rows.length && state.extensionQuery.trim()) {
+      entire.style.height = '100px';
+      entire.innerHTML = `<div class="empty-list">No types match “${escapeHtml(state.extensionQuery.trim())}”.</div>`;
+    } else {
+      entire.style.height = `${rows.length * ROW_HEIGHT}px`;
+      const first = Math.max(0, Math.floor(top / ROW_HEIGHT) - 5);
+      const last = Math.min(rows.length, Math.ceil((top + scroll.clientHeight) / ROW_HEIGHT) + 5);
+      const html = [];
+      for (let index = first; index < last; index += 1) {
+        const group = rows[index];
+        const selected = group.extension === state.highlightExtension || group.extension === state.pendingExtension;
+        const pending = group.extension === state.pendingExtension;
+        const color = colorForExtension(group.extension);
+        const share = group[METRIC()] / Math.max(1, total);
+        const desc = descriptionForExtension(group.extension);
+        html.push(`<div class="extension-row${selected ? ' selected' : ''}${pending ? ' pending' : ''}" data-extension="${escapeHtml(group.extension)}" style="top:${index * ROW_HEIGHT}px;position:absolute;left:0;right:0;--row-color:${color};--share:${Math.min(100, share * 100).toFixed(1)}%" role="button" tabindex="0" aria-pressed="${selected}" aria-busy="${pending}" aria-label="Filter ${escapeHtml(displayExtension(group.extension))} files" title="${escapeHtml(displayExtension(group.extension))} — ${escapeHtml(desc)} (${formatNumber(group.count)} files)">
+          <span>${escapeHtml(displayExtension(group.extension))}</span>
+          <span><span class="color-swatch" style="background:${color}"></span></span>
+          <span>${escapeHtml(desc)}</span>
+          <span title="${formatNumber(group[METRIC()])} bytes">${formatBytes(group[METRIC()])}</span>
+          <span>${formatPercent(share)}</span>
+        </div>`);
+      }
+      entire.innerHTML = html.join('');
     }
-    entire.innerHTML = html.join('');
-    $('#extension-count').textContent = `${rows.length} types`;
-    $('#clear-selection').disabled = !(state.highlightExtension || state.pendingExtension);
+    $('#extension-count').textContent = state.extensionQuery.trim()
+      ? `${rows.length}/${state.sortedExtensions.length}`
+      : `${state.sortedExtensions.length} types`;
+    const clearBtn = $('#clear-selection');
+    const filterActive = Boolean(state.highlightExtension || state.pendingExtension);
+    clearBtn.disabled = !filterActive;
+    clearBtn.classList.toggle('filter-active', filterActive);
+    const clearLabel = clearBtn.querySelector('span');
+    if (clearLabel) {
+      clearLabel.textContent = state.highlightExtension
+        ? `Clear ${selectedExtensionLabel()}`
+        : 'Clear filter';
+    }
+    updateSortMarks();
+  }
+
+  function sortedLargestFiles(files) {
+    const list = [...files];
+    const query = state.treeQuery.trim().toLowerCase();
+    const filtered = query
+      ? list.filter((file) => file.name.toLowerCase().includes(query) || file.path.toLowerCase().includes(query))
+      : list;
+    const key = state.largestSortKey;
+    filtered.sort((left, right) => {
+      let diff = 0;
+      if (key === 'name') diff = left.name.localeCompare(right.name, undefined, { numeric: true });
+      else if (key === 'folder') diff = left.path.localeCompare(right.path, undefined, { numeric: true });
+      else if (key === 'extension') diff = displayExtension(left.extension).localeCompare(displayExtension(right.extension));
+      else if (key === 'physical') diff = left.physical - right.physical;
+      else diff = left.logical - right.logical;
+      if (diff === 0) diff = left.name.localeCompare(right.name);
+      return state.largestSortAscending ? diff : -diff;
+    });
+    return filtered;
   }
 
   function renderLargest() {
     const container = $('#largest-rows');
     const extension = state.highlightExtension;
-    const files = extension ? state.largestByExtension.get(extension) : state.largest;
-    if (!files?.length) {
+    const rawFiles = extension ? state.largestByExtension.get(extension) : state.largest;
+    if (!rawFiles?.length) {
       const message = state.scanning
-        ? 'The largest-files ranking is available when the scan completes.'
+        ? 'The largest-files ranking will appear when the scan completes.'
         : state.largestLoading === extension ? `Loading largest ${selectedExtensionLabel()} files…`
           : extension ? 'No matching files were found.' : 'No regular files were found.';
       container.innerHTML = `<div class="empty-list">${message}</div>`;
+      updateSortMarks();
       return;
     }
-    container.innerHTML = files.map((file) => `<div class="largest-row" data-path="${escapeHtml(file.path)}" data-extension="${escapeHtml(file.extension)}" title="${escapeHtml(file.path)} — double-click to open">
-      <span>${escapeHtml(file.name)}</span><span>${escapeHtml(file.path.slice(0, -file.name.length).replace(/[\\/]$/, ''))}</span><span>${formatBytes(file.physical)}</span><span>${formatBytes(file.logical)}</span><span>${escapeHtml(displayExtension(file.extension))}</span>
-    </div>`).join('');
+    const files = sortedLargestFiles(rawFiles);
+    if (!files.length) {
+      container.innerHTML = `<div class="empty-list">No largest files match “${escapeHtml(state.treeQuery.trim())}”.</div>`;
+      updateSortMarks();
+      return;
+    }
+    container.innerHTML = files.map((file) => {
+      const folder = file.path.slice(0, -file.name.length).replace(/[\\/]$/, '');
+      const color = colorForExtension(file.extension);
+      const selected = state.selectedLargestPath === file.path;
+      return `<div class="largest-row${selected ? ' selected' : ''}" data-path="${escapeHtml(file.path)}" data-extension="${escapeHtml(file.extension)}" title="${escapeHtml(file.path)} — double-click to open, right-click for actions">
+        <span class="largest-name">${escapeHtml(file.name)}</span>
+        <span class="largest-folder">${escapeHtml(folder)}</span>
+        <span class="num-col" title="${formatNumber(file.physical)} bytes">${formatBytes(file.physical)}</span>
+        <span class="num-col" title="${formatNumber(file.logical)} bytes">${formatBytes(file.logical)}</span>
+        <span><span class="ext-pill"><i class="ext-dot" style="background:${color}"></i>${escapeHtml(displayExtension(file.extension))}</span></span>
+      </div>`;
+    }).join('');
+    updateSortMarks();
   }
 
   async function loadLargestFiles(extension) {
@@ -349,19 +625,64 @@
     const detail = $('#extension-detail');
     if (state.pendingExtension) {
       const label = selectedExtensionLabel();
+      const color = colorForExtension(state.pendingExtension);
       const message = state.scanning ? `${label} filter will be applied when the scan finishes` : `Applying ${label} filter…`;
-      detail.innerHTML = `<div class="detail-content"><strong>${escapeHtml(label)}</strong><span>${escapeHtml(message)}</span></div>`;
+      detail.innerHTML = `
+        <div class="detail-badge"><span class="detail-dot" style="background:${color}"></span></div>
+        <div class="detail-content"><strong>${escapeHtml(label)}</strong><span>${escapeHtml(message)}</span></div>
+      `;
     } else if (state.highlightExtension) {
       const group = state.extensions.get(state.highlightExtension);
       if (group) {
-        detail.innerHTML = `<div class="detail-content"><strong>${escapeHtml(displayExtension(group.extension))} · ${formatBytes(group[METRIC()], true)}</strong><span>${formatNumber(group.count)} files · ${escapeHtml(extensionDescriptions[group.extension] || 'Only matching files are shown')}</span></div>`;
+        const color = colorForExtension(group.extension);
+        const total = [...state.extensions.values()].reduce((sum, item) => sum + (item[METRIC()] || 0), 0);
+        const share = formatPercent(group[METRIC()] / Math.max(1, total));
+        detail.innerHTML = `
+          <div class="detail-badge"><span class="detail-dot" style="background:${color}"></span></div>
+          <div class="detail-content">
+            <strong>${escapeHtml(displayExtension(group.extension))} · ${formatBytes(group[METRIC()], true)} (${share})</strong>
+            <span>${formatNumber(group.count)} files · ${escapeHtml(descriptionForExtension(group.extension))}</span>
+          </div>
+          <div class="detail-actions">
+            <button type="button" class="detail-action-btn" data-detail-action="largest" title="View largest ${escapeHtml(displayExtension(group.extension))} files"><i data-lucide="list-ordered"></i></button>
+          </div>
+        `;
+        refreshIcons();
       }
     } else {
       const node = selectedNode();
-      detail.innerHTML = node
-        ? `<div class="detail-content"><strong>${escapeHtml(node.name)} · ${formatBytes(nodeSize(node), true)}${node.complete ? '' : ' (partial)'}</strong><span>${formatNumber(nodeFileCount(node))} files · ${formatNumber(nodeDirectoryCount(node))} folders${node.error ? ` · ${escapeHtml(node.error)}` : ''}</span></div>`
-        : '<span class="muted">Select an extension to show only matching files.</span>';
+      if (node) {
+        detail.innerHTML = `
+          <div class="detail-badge folder-badge"><i data-lucide="${node.id === state.rootId ? 'hard-drive' : 'folder'}"></i></div>
+          <div class="detail-content">
+            <strong>${escapeHtml(node.name)} · ${formatBytes(nodeSize(node), true)}${node.complete ? '' : ' (partial)'}</strong>
+            <span>${formatNumber(nodeFileCount(node))} files · ${formatNumber(nodeDirectoryCount(node))} folders${node.error ? ` · ${escapeHtml(node.error)}` : ''}</span>
+          </div>
+          <div class="detail-actions">
+            <button type="button" class="detail-action-btn" data-detail-action="reveal" title="Reveal in file manager"><i data-lucide="folder-search"></i></button>
+            <button type="button" class="detail-action-btn" data-detail-action="copy" title="Copy path"><i data-lucide="copy"></i></button>
+          </div>
+        `;
+        refreshIcons();
+      } else {
+        detail.innerHTML = '<span class="muted">Select an extension to show only matching files.</span>';
+      }
     }
+  }
+
+  function updateScopeBadge(nodeId) {
+    const badge = $('#treemap-scope-badge');
+    if (!badge) return;
+    const node = state.nodes.get(nodeId);
+    const root = state.nodes.get(state.rootId);
+    if (!node || !root || node.id === root.id) {
+      badge.classList.add('hidden');
+      badge.textContent = '';
+      return;
+    }
+    const share = formatPercent(nodeSize(node) / Math.max(1, nodeSize(root)));
+    badge.textContent = `${formatBytes(nodeSize(node))} · ${share}`;
+    badge.classList.remove('hidden');
   }
 
   function renderBreadcrumb(nodeId) {
@@ -374,6 +695,7 @@
     }
     if (!nodes.length) {
       breadcrumb.textContent = state.directory || 'Waiting for a scan';
+      updateScopeBadge(null);
       return;
     }
     const html = [`<button class="breadcrumb-root" data-breadcrumb="${state.rootId}" title="Go to scan root: ${escapeHtml(state.directory)}" aria-label="Go to scan root: ${escapeHtml(state.directory)}"><i data-lucide="hard-drive"></i></button>`];
@@ -383,7 +705,26 @@
       html.push(`<span class="breadcrumb-separator" aria-hidden="true">›</span><button class="breadcrumb-link" data-breadcrumb="${entry.id}" title="${escapeHtml(entry.path)}"${current ? ' aria-current="location" disabled' : ''}>${escapeHtml(entry.name)}</button>`);
     }
     breadcrumb.innerHTML = html.join('');
+    updateScopeBadge(nodeId);
     refreshIcons();
+  }
+
+  function updateToolbarControls() {
+    const normalized = (state.directory || '').replace(/[\\/]+$/, '');
+    const atFsRoot = !normalized || /^[A-Za-z]:$/.test(normalized) || (!normalized.includes('/') && !normalized.includes('\\'));
+    $('#up-button').disabled = !state.directory || atFsRoot;
+    $('#zoom-out-button').disabled = !state.canZoomOut;
+    const selectedItem = state.treeItems.get(state.selectedId);
+    const canZoomIn = Boolean(
+      state.treebox
+      && selectedItem
+      && selectedItem.children
+      && selectedItem.children.length > 0
+      && state.selectedId !== state.activeTreeNodeId
+    );
+    $('#zoom-in-button').disabled = !canZoomIn;
+    $('#metric-allocated').classList.toggle('active', !state.settings.logical);
+    $('#metric-logical').classList.toggle('active', state.settings.logical);
   }
 
   function selectDirectory(id, options = {}) {
@@ -394,15 +735,21 @@
     revealSelectionInTree();
     renderExtensions();
     updateSelectionDetail();
-    $('#selection-path').textContent = state.nodes.get(id).path;
-    renderBreadcrumb(id);
+    const node = state.nodes.get(id);
+    $('#selection-path').textContent = node.path;
+    $('#selection-path').title = `${node.path} — click to copy`;
     if (options.zoom !== false) {
+      renderBreadcrumb(id);
       const item = state.treeItems.get(id);
-      if (state.treebox && id === state.rootId) state.treebox.zoomTo(null).catch(() => {});
-      else if (state.treebox && item && item.children && item.children.length) {
+      if (state.treebox && id === state.rootId) {
+        state.treebox.zoomTo(null).catch(() => {});
+      } else if (state.treebox && item && item.children && item.children.length) {
         state.treebox.zoomTo(item).catch(() => {});
       }
+    } else if (options.updateBreadcrumb) {
+      renderBreadcrumb(id);
     }
+    updateToolbarControls();
   }
 
   function selectedExtensionLabel() {
@@ -442,7 +789,7 @@
     updateViewLabels();
     renderExtensions();
     updateSelectionDetail();
-    setStatus(`Filtering ${selectedExtensionLabel()} files…`, 'loader-circle');
+    setStatus(`Filtering ${selectedExtensionLabel()} files…`, 'loader-circle', 'busy');
     requestAnimationFrame(() => setTimeout(() => {
       if (request !== state.filterRequest) return;
       try {
@@ -492,6 +839,7 @@
       renderExtensions();
       updateSelectionDetail();
       updateStatus();
+      updateToolbarControls();
     };
     if (immediate) {
       clearTimeout(state.uiTimer);
@@ -502,7 +850,15 @@
   }
 
   function sortExtensions() {
-    state.sortedExtensions = [...state.extensions.values()].sort((left, right) => right[METRIC()] - left[METRIC()] || left.extension.localeCompare(right.extension));
+    const key = state.extSortKey;
+    const metric = METRIC();
+    state.sortedExtensions = [...state.extensions.values()].sort((left, right) => {
+      let diff = 0;
+      if (key === 'extension') diff = displayExtension(left.extension).localeCompare(displayExtension(right.extension));
+      else diff = (left[metric] || 0) - (right[metric] || 0);
+      if (diff === 0) diff = left.extension.localeCompare(right.extension);
+      return state.extSortAscending ? diff : -diff;
+    });
   }
 
   function mergeExtensions(groups) {
@@ -532,6 +888,8 @@
           state.selectedId = node.id;
           state.activeTreeNodeId = node.id;
           state.expanded.add(node.id);
+          $('#selection-path').textContent = node.path;
+          $('#selection-path').title = `${node.path} — click to copy`;
           renderBreadcrumb(node.id);
         }
       } else if (record.op === 'done') {
@@ -580,6 +938,63 @@
     return totals;
   }
 
+  function computeSubtreeExtensions() {
+    const metric = METRIC();
+    const byNode = new Map();
+    const nodes = [...state.nodes.values()].reverse();
+    for (const node of nodes) {
+      const map = new Map();
+      for (const group of node.extensions || []) {
+        const weight = group[metric] || 0;
+        if (weight <= 0) continue;
+        map.set(group.extension, (map.get(group.extension) || 0) + weight);
+      }
+      for (const childId of node.children) {
+        const childEntries = byNode.get(childId);
+        if (!childEntries) continue;
+        for (const [ext, weight] of childEntries) {
+          map.set(ext, (map.get(ext) || 0) + weight);
+        }
+      }
+      byNode.set(node.id, map);
+    }
+    state.subtreeExtensions = byNode;
+  }
+
+  function buildPartsForNode(nodeId, totalWeight) {
+    if (!state.settings.showParts || state.highlightExtension || totalWeight <= 0) return null;
+    const map = state.subtreeExtensions.get(nodeId);
+    if (!map || map.size === 0) return null;
+    const sorted = [...map.entries()].sort((a, b) => b[1] - a[1]);
+    const parts = [];
+    let accounted = 0;
+    for (const [extension, weight] of sorted) {
+      if (parts.length >= 7) break;
+      if (weight / totalWeight < 0.02 && parts.length >= 2) break;
+      parts.push({ extension, weight, color: paintPart });
+      accounted += weight;
+    }
+    const remainder = totalWeight - accounted;
+    if (remainder > 0 && sorted.length > parts.length) {
+      parts.push({ extension: null, weight: remainder, color: paintPart });
+    }
+    return parts.length > 1 ? parts : null;
+  }
+
+  function dominantSubtreeExtension(node) {
+    const map = state.subtreeExtensions.get(node.id);
+    if (!map || !map.size) return node.dominantExtension || EMPTY_EXTENSION;
+    let bestExt = EMPTY_EXTENSION;
+    let bestWeight = -1;
+    for (const [ext, weight] of map) {
+      if (weight > bestWeight) {
+        bestWeight = weight;
+        bestExt = ext;
+      }
+    }
+    return bestExt;
+  }
+
   function buildDirectoryItem(node, level) {
     const children = [];
     if (level < state.settings.maxDepth) {
@@ -593,24 +1008,51 @@
         const weight = group[METRIC()] || 0;
         if (weight <= 0) continue;
         children.push({
-          kind: 'extension', nodeId: node.id, extension: group.extension,
+          kind: 'extension',
+          nodeId: node.id,
+          extension: group.extension,
           text: `${displayExtension(group.extension)}\n${formatBytes(weight)}`,
-          weight, count: group.count, color: paintItem
+          weight,
+          count: group.count,
+          color: paintItem
         });
       }
     }
     const ownSize = nodeSize(node);
     if (state.highlightTotals && node.id !== state.rootId && nodeFileCount(node) === 0) return null;
     if (!children.length && ownSize <= 0 && !node.complete) return null;
+    const parts = buildPartsForNode(node.id, ownSize);
     const item = {
-      kind: 'directory', nodeId: node.id, text: node.name,
+      kind: 'directory',
+      nodeId: node.id,
+      name: node.name,
+      text: ownSize > 0 ? `${node.name}\n${formatBytes(ownSize)}` : node.name,
       children: children.length ? children : null,
-      dominantExtension: node.dominantExtension,
+      dominantExtension: dominantSubtreeExtension(node),
       color: paintItem
     };
+    if (parts) item.parts = parts;
     if (!item.children) item.weight = ownSize;
     state.treeItems.set(node.id, item);
     return item;
+  }
+
+  function buildTreeboxStyle() {
+    return {
+      gap: state.settings.frames ? 5 : 2,
+      cornerRadius: state.settings.rounded ? 4 : 0,
+      fontFamily: '"Inter", "Segoe UI", "Liberation Sans", sans-serif',
+      minFontSize: 8,
+      maxFontSize: 13,
+      fontWeight: 600,
+      textColor: state.settings.labels ? '#f5f8fc' : 'rgba(0,0,0,0)',
+      textStroke: state.settings.labels ? 'rgba(8, 12, 18, 0.84)' : null,
+      textAlign: 'start',
+      textPadding: 6,
+      hoverOpacity: 0.45,
+      hoverFilter: 'brightness(114%) saturate(116%)',
+      previewSingleChild: !state.settings.skipSingleChild
+    };
   }
 
   function scheduleTreeBuild(immediate = false) {
@@ -632,6 +1074,7 @@
     if (!root) return;
     state.treeItems = new Map();
     if (!state.highlightExtension) state.highlightTotals = null;
+    computeSubtreeExtensions();
     const rootItem = buildDirectoryItem(root, 0);
     const data = rootItem ? (rootItem.children || [rootItem]) : [];
     const oldZoom = state.activeTreeNodeId;
@@ -639,38 +1082,99 @@
       state.treebox.destroy();
       state.treebox = null;
     }
+    hideTreemapTooltip();
     $('#empty-state').classList.toggle('hidden', data.length > 0);
     if (!data.length || $('#treemap').clientWidth < 10 || $('#treemap').clientHeight < 10) return;
     state.hoverItem = null;
+    state.canZoomOut = false;
     try {
       state.treebox = new window.treebox({
         pixelRatio: Math.min(window.devicePixelRatio || 1, 2),
         data,
         domElement: $('#treemap'),
         eventHandler: handleTreeboxEvent,
-        style: {
-          gap: state.settings.frames ? 4 : 2,
-          cornerRadius: 0,
-          fontFamily: '"Segoe UI", sans-serif',
-          minFontSize: 6,
-          maxFontSize: 13,
-          fontWeight: 'normal',
-          textColor: state.settings.labels ? '#f7f9fc' : 'rgba(0,0,0,0)',
-          textStroke: state.settings.labels ? 'rgba(5,8,12,.75)' : null,
-          textAlign: 'start',
-          textPadding: 5,
-          hoverOpacity: .56,
-          hoverFilter: 'brightness(112%) saturate(115%)'
-        }
+        style: buildTreeboxStyle()
       });
       const zoomItem = state.treeItems.get(oldZoom);
       if (zoomItem && zoomItem.children && oldZoom !== state.rootId) {
         state.treebox.zoomTo(zoomItem, { animate: false }).catch(() => {});
       }
+      updateToolbarControls();
     } catch (error) {
       console.error(error);
       showToast(`The treemap could not be drawn: ${error.message}`);
     }
+  }
+
+  function hideTreemapTooltip() {
+    const tooltip = $('#treemap-tooltip');
+    if (!tooltip) return;
+    tooltip.classList.add('hidden');
+    tooltip.setAttribute('aria-hidden', 'true');
+  }
+
+  function positionTreemapTooltip() {
+    const tooltip = $('#treemap-tooltip');
+    const host = $('#treemap');
+    if (!tooltip || !host || tooltip.classList.contains('hidden')) return;
+    const margin = 10;
+    const offset = 14;
+    const maxLeft = Math.max(margin, host.clientWidth - tooltip.offsetWidth - margin);
+    const maxTop = Math.max(margin, host.clientHeight - tooltip.offsetHeight - margin);
+    let left = state.pointerPos.x + offset;
+    let top = state.pointerPos.y + offset;
+    if (left > maxLeft) left = Math.max(margin, state.pointerPos.x - tooltip.offsetWidth - offset);
+    if (top > maxTop) top = Math.max(margin, state.pointerPos.y - tooltip.offsetHeight - offset);
+    tooltip.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
+  }
+
+  function renderTreemapTooltip(item) {
+    const tooltip = $('#treemap-tooltip');
+    if (!tooltip) return;
+    if (!item || !state.pointerInTreemap || state.pointerDragging || state.screenshotMode) {
+      hideTreemapTooltip();
+      return;
+    }
+    const node = state.nodes.get(item.nodeId);
+    const root = state.nodes.get(state.rootId);
+    const rootSize = Math.max(1, nodeSize(root));
+    if (item.kind === 'extension') {
+      const color = colorForExtension(item.extension);
+      const share = formatPercent(item.weight / rootSize);
+      tooltip.innerHTML = `
+        <div class="tt-head">
+          <span class="tt-swatch" style="background:${color}"></span>
+          <span class="tt-title">${escapeHtml(displayExtension(item.extension))} · ${escapeHtml(descriptionForExtension(item.extension))}</span>
+        </div>
+        <div class="tt-metrics">${formatBytes(item.weight)} <small>${share} of scan · ${formatNumber(item.count)} files</small></div>
+        <div class="tt-path">${escapeHtml(node?.path || '')}</div>
+        <div class="tt-hint">Click to filter ${escapeHtml(displayExtension(item.extension))} · Right-click for actions</div>
+      `;
+    } else if (node) {
+      const size = nodeSize(node);
+      const share = formatPercent(size / rootSize);
+      const map = state.subtreeExtensions.get(node.id);
+      const topExts = map ? [...map.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3) : [];
+      const chips = topExts.length
+        ? `<div class="tt-chips">${topExts.map(([ext, weight]) => `<span class="tt-chip"><i style="background:${colorForExtension(ext)}"></i>${escapeHtml(displayExtension(ext))} ${formatPercent(weight / Math.max(1, size))}</span>`).join('')}</div>`
+        : '';
+      tooltip.innerHTML = `
+        <div class="tt-head">
+          <span class="tt-swatch" style="background:${colorForExtension(item.dominantExtension || EMPTY_EXTENSION)}"></span>
+          <span class="tt-title">${escapeHtml(node.name)}</span>
+        </div>
+        <div class="tt-metrics">${formatBytes(size)} <small>${share} · ${formatNumber(nodeFileCount(node))} files</small></div>
+        <div class="tt-path">${escapeHtml(node.path)}</div>
+        ${chips}
+        <div class="tt-hint">Click to zoom · Ctrl+Click to open · Right-click for actions</div>
+      `;
+    } else {
+      hideTreemapTooltip();
+      return;
+    }
+    tooltip.classList.remove('hidden');
+    tooltip.setAttribute('aria-hidden', 'false');
+    positionTreemapTooltip();
   }
 
   function handleTreeboxEvent(type, payload) {
@@ -679,20 +1183,24 @@
       if (payload) {
         const node = state.nodes.get(payload.nodeId);
         if (payload.kind === 'extension') {
-          $('#hover-detail').textContent = `${payload.text.replace('\n', ' · ')} · ${formatNumber(payload.count)} files in ${node?.name || ''}`;
+          $('#hover-detail').textContent = `${displayExtension(payload.extension)} · ${formatBytes(payload.weight)} · ${formatNumber(payload.count)} files in ${node?.name || ''}`;
         } else if (node) {
-          $('#hover-detail').textContent = `${formatBytes(nodeSize(node))} · ${formatNumber(nodeFileCount(node))} files`;
+          $('#hover-detail').textContent = `${node.name} · ${formatBytes(nodeSize(node))} · ${formatNumber(nodeFileCount(node))} files`;
         }
-      } else $('#hover-detail').textContent = '';
+      } else {
+        $('#hover-detail').textContent = '';
+      }
+      renderTreemapTooltip(payload);
     } else if (type === 'zoom') {
+      state.canZoomOut = Boolean(payload.canZoomOut);
       if (payload.node && payload.node.kind === 'directory') {
         state.activeTreeNodeId = payload.node.nodeId;
-        selectDirectory(payload.node.nodeId, { zoom: false, keepExtension: true });
+        selectDirectory(payload.node.nodeId, { zoom: false, keepExtension: true, updateBreadcrumb: true });
       } else {
         state.activeTreeNodeId = state.rootId;
         renderBreadcrumb(state.rootId);
       }
-      $('#zoom-out-button').disabled = !payload.canZoomOut;
+      updateToolbarControls();
     } else if (type === 'open' && payload) {
       const node = state.nodes.get(payload.nodeId);
       if (node) window.diskScope.open(node.path).then((error) => { if (error) showToast(error); }).catch((error) => showToast(error.message));
@@ -703,6 +1211,7 @@
     if (state.treebox) state.treebox.destroy();
     state.treebox = null;
     state.treeItems.clear();
+    state.subtreeExtensions.clear();
     state.nodes.clear();
     state.nodePaths.clear();
     state.extensions.clear();
@@ -710,7 +1219,9 @@
     state.expanded.clear();
     state.rootId = null;
     state.selectedId = null;
+    state.selectedLargestPath = null;
     state.activeTreeNodeId = null;
+    state.canZoomOut = false;
     state.highlightExtension = null;
     state.highlightTotals = null;
     state.pendingExtension = null;
@@ -718,6 +1229,8 @@
     state.filterRequest += 1;
     state.filterLockUntil = 0;
     state.hoverItem = null;
+    state.lastScanDurationMs = null;
+    hideTreemapTooltip();
     updateViewLabels();
     state.largest = [];
     state.largestByExtension.clear();
@@ -729,11 +1242,21 @@
     state.treeBuildTimer = null;
     $('#directory-rows').innerHTML = '';
     $('#extension-rows').innerHTML = '';
+    $('#extension-bar').innerHTML = '';
     $('#largest-rows').innerHTML = '';
     $('#breadcrumb').textContent = state.directory;
     $('#hover-detail').textContent = '';
+    $('#selection-path').textContent = '';
+    updateScopeBadge(null);
     $('#empty-state').classList.remove('hidden');
     renderLargest();
+    updateToolbarControls();
+  }
+
+  function rememberRecent(directory) {
+    if (!directory) return;
+    state.recents = [directory, ...state.recents.filter((entry) => entry !== directory)].slice(0, 6);
+    saveStorage(STORAGE_RECENTS_KEY, state.recents);
   }
 
   async function startScan(directory = state.directory) {
@@ -748,16 +1271,19 @@
       state.jobId = result.jobId;
       state.directory = result.directory;
       state.scanning = true;
+      state.scanStartedAt = performance.now();
+      rememberRecent(result.directory);
       $('#path-input').value = state.directory;
       $('#breadcrumb').textContent = state.directory;
       $('#stop-button').disabled = false;
       $('#refresh-button').disabled = true;
       $('#scan-overlay').classList.remove('hidden');
-      setStatus('Scanning', 'loader-circle');
+      setStatus('Scanning', 'loader-circle', 'busy');
       updateStatus();
+      updateToolbarControls();
     } catch (error) {
       state.scanning = false;
-      setStatus('Unable to scan', 'circle-alert');
+      setStatus('Unable to scan', 'circle-alert', 'error');
       showToast(error.message.replace(/^Error invoking remote method '[^']+': Error: /, ''));
     }
   }
@@ -774,8 +1300,9 @@
     $('#stop-button').disabled = true;
     $('#refresh-button').disabled = false;
     $('#scan-overlay').classList.add('hidden');
-    setStatus('Stopped', 'circle-stop');
+    setStatus('Stopped', 'circle-stop', 'warn');
     scheduleTreeBuild(true);
+    updateToolbarControls();
   }
 
   function onScanState(message) {
@@ -789,14 +1316,16 @@
     $('#scan-overlay').classList.add('hidden');
     if (message.status === 'complete') {
       state.largest = message.largest || [];
+      state.lastScanDurationMs = performance.now() - state.scanStartedAt;
       setStatus('Ready', 'check-circle-2');
       const root = state.nodes.get(state.rootId);
       if (root && root.children.length < 16) {
         for (const child of root.children) state.expanded.add(child);
       }
-    } else if (message.status === 'cancelled') setStatus('Stopped', 'circle-stop');
-    else if (message.status === 'error') {
-      setStatus('Scan error', 'circle-alert');
+    } else if (message.status === 'cancelled') {
+      setStatus('Stopped', 'circle-stop', 'warn');
+    } else if (message.status === 'error') {
+      setStatus('Scan error', 'circle-alert', 'error');
       showToast(message.error || 'The scan could not be completed.', 6500);
     }
     scheduleTreeBuild(true);
@@ -806,15 +1335,25 @@
     if (queuedExtension) selectExtension(queuedExtension, false);
   }
 
-  function setStatus(text, icon) {
+  function setStatus(text, icon, tone = 'ok') {
     $('#status-text').textContent = text;
-    $('#status-icon').innerHTML = `<i data-lucide="${icon}"></i>`;
+    const container = $('#status-icon');
+    container.className = `status-icon${tone === 'busy' ? ' is-busy' : tone === 'warn' ? ' is-warn' : tone === 'error' ? ' is-error' : ''}`;
+    container.innerHTML = `<i data-lucide="${icon}"></i>`;
     refreshIcons();
   }
 
   function updateStatus() {
     const progress = state.progress;
-    $('#scan-stats').textContent = `${formatNumber(progress.totalFiles)} files · ${formatBytes(progress[METRIC() === 'logical' ? 'totalLogical' : 'totalPhysical'])}${progress.totalErrors ? ` · ${progress.totalErrors} unreadable` : ''}`;
+    const totalSize = progress[METRIC() === 'logical' ? 'totalLogical' : 'totalPhysical'];
+    const parts = [
+      `${formatNumber(progress.totalFiles)} files`,
+      `${formatNumber(progress.totalDirectories)} folders`,
+      formatBytes(totalSize)
+    ];
+    if (progress.totalErrors) parts.push(`${progress.totalErrors} unreadable`);
+    if (!state.scanning && state.lastScanDurationMs !== null) parts.push(formatDuration(state.lastScanDurationMs));
+    $('#scan-stats').textContent = parts.join(' · ');
     const root = state.nodes.get(state.rootId);
     $('#root-summary').textContent = root ? `${formatBytes(nodeSize(root))} in ${formatNumber(nodeFileCount(root))} files` : '';
     $('#scan-overlay-text').textContent = `${formatNumber(progress.totalDirectories)} folders · ${formatNumber(progress.totalFiles)} files scanned`;
@@ -830,7 +1369,7 @@
   function parentDirectory() {
     if (!state.directory) return;
     const normalized = state.directory.replace(/[\\/]+$/, '');
-    if (!normalized || /^[A-Za-z]:$/.test(normalized) || !normalized.includes('/') && !normalized.includes('\\')) return;
+    if (!normalized || /^[A-Za-z]:$/.test(normalized) || (!normalized.includes('/') && !normalized.includes('\\'))) return;
     const parent = normalized.slice(0, Math.max(normalized.lastIndexOf('/'), normalized.lastIndexOf('\\')));
     if (parent && parent !== state.directory) startScan(/^[A-Za-z]:$/.test(parent) ? `${parent}\\` : parent);
     else if (normalized.startsWith('/') && normalized.slice(1).includes('/')) startScan('/');
@@ -842,47 +1381,126 @@
     $('#largest-files-tab').classList.toggle('active', tab === 'largest');
     $('#directory-container').classList.toggle('hidden', tab !== 'all');
     $('#largest-container').classList.toggle('hidden', tab !== 'largest');
+    $('#tree-filter-input').placeholder = tab === 'largest' ? 'Filter largest files…' : 'Filter folders…';
     if (tab === 'largest') renderLargest();
     else renderDirectoryRows();
   }
 
-  const menuDefinitions = {
-    file: [
-      { label: 'Open folder…', icon: 'folder-open', shortcut: 'Ctrl+O', action: chooseDirectory },
-      { label: 'Rescan current folder', icon: 'refresh-cw', shortcut: 'F5', action: () => startScan() },
-      { label: 'Stop scan', icon: 'square', shortcut: 'Ctrl+.', action: cancelScan },
-      { divider: true },
-      { label: 'Exit', icon: 'log-out', action: () => window.close() }
-    ],
-    edit: [
-      { label: 'Select scan root', icon: 'folder-root', action: () => state.rootId !== null && selectDirectory(state.rootId) },
-      { label: 'Reveal selection in file manager', icon: 'folder-search', action: revealSelected },
-      { label: 'Open selected folder', icon: 'external-link', action: openSelected },
-      { divider: true },
-      { label: 'Clear extension filter', icon: 'eraser', action: clearHighlight }
-    ],
-    view: [
-      { label: 'Directory tree', icon: 'folder-tree', action: () => switchTab('all') },
-      { label: 'Largest files', icon: 'list-ordered', action: () => switchTab('largest') },
-      { divider: true },
-      { label: 'Zoom to selected directory', icon: 'zoom-in', action: () => selectDirectory(state.selectedId) },
-      { label: 'Zoom out', icon: 'zoom-out', shortcut: 'Esc', action: () => state.treebox?.zoomOut() },
-      { label: 'Treemap settings', icon: 'sliders-horizontal', action: toggleOptions }
-    ],
-    tools: [
-      { label: 'Use logical file size', icon: 'ruler', action: () => { $('#use-logical').checked = true; $('#use-logical').dispatchEvent(new Event('change')); } },
-      { label: 'Use allocated file size', icon: 'database', action: () => { $('#use-logical').checked = false; $('#use-logical').dispatchEvent(new Event('change')); } },
-      { divider: true },
-      { label: 'Keyboard shortcuts', icon: 'keyboard', action: showShortcuts }
-    ],
-    help: [
-      { label: 'Treebox controls', icon: 'mouse-pointer-2', action: showShortcuts },
-      { label: 'About DiskScope', icon: 'info', action: () => window.diskScope.showAbout() }
-    ]
-  };
+  function setLogicalMetric(logical) {
+    const next = Boolean(logical);
+    $('#use-logical').checked = next;
+    if (state.settings.logical === next) {
+      updateToolbarControls();
+      return;
+    }
+    state.settings.logical = next;
+    persistSettings();
+    sortExtensions();
+    scheduleTreeBuild(true);
+    scheduleUiUpdate(true);
+  }
 
-  function showShortcuts() {
-    showToast('Treemap: click to zoom, drag to frame, scroll or Escape to zoom out.\nKeyboard: arrows to choose, Enter to zoom, Shift+Enter to open.\nScan: Ctrl+O opens a folder, F5 rescans, Ctrl+. stops.', 7500);
+  function applyTreeboxStyleChange() {
+    persistSettings();
+    if (state.treebox && typeof state.treebox.setStyle === 'function') {
+      state.treebox.setStyle(buildTreeboxStyle());
+    } else {
+      scheduleTreeBuild(true);
+    }
+  }
+
+  function syncSettingsInputs() {
+    $('#show-labels').checked = state.settings.labels;
+    $('#show-frames').checked = state.settings.frames;
+    $('#show-parts').checked = state.settings.showParts;
+    $('#skip-single-child').checked = state.settings.skipSingleChild;
+    $('#rounded-tiles').checked = state.settings.rounded;
+    $('#use-logical').checked = state.settings.logical;
+    $('#max-depth').value = String(state.settings.maxDepth);
+    updateToolbarControls();
+  }
+
+  function persistSettings() {
+    saveStorage(STORAGE_SETTINGS_KEY, state.settings);
+  }
+
+  function resetSettings() {
+    state.settings = { ...DEFAULT_SETTINGS };
+    persistSettings();
+    syncSettingsInputs();
+    sortExtensions();
+    scheduleTreeBuild(true);
+    scheduleUiUpdate(true);
+    showToast('Display settings reset to defaults', 1800);
+  }
+
+  function expandSubtree(id, depthLimit = 4) {
+    const visit = (nodeId, depth) => {
+      const node = state.nodes.get(nodeId);
+      if (!node || depth > depthLimit) return;
+      if (node.children.length) state.expanded.add(nodeId);
+      for (const childId of node.children) visit(childId, depth + 1);
+    };
+    visit(id, 0);
+    renderDirectoryRows();
+  }
+
+  function collapseAllToRoot() {
+    state.expanded.clear();
+    if (state.rootId !== null) state.expanded.add(state.rootId);
+    renderDirectoryRows();
+  }
+
+  function getMenuDefinitions() {
+    return {
+      file: [
+        { label: 'Open folder…', icon: 'folder-open', shortcut: 'Ctrl+O', action: chooseDirectory },
+        { label: 'Rescan current folder', icon: 'refresh-cw', shortcut: 'F5', action: () => startScan() },
+        { label: 'Stop scan', icon: 'square', shortcut: 'Ctrl+.', disabled: !state.scanning, action: cancelScan },
+        { divider: true },
+        { label: 'Exit', icon: 'log-out', action: () => window.close() }
+      ],
+      edit: [
+        { label: 'Select scan root', icon: 'folder-root', disabled: state.rootId === null, action: () => state.rootId !== null && selectDirectory(state.rootId) },
+        { label: 'Copy selected path', icon: 'copy', shortcut: 'Ctrl+C', disabled: !selectedNode(), action: () => copyPath(selectedNode()?.path) },
+        { label: 'Reveal selection in file manager', icon: 'folder-search', disabled: !selectedNode(), action: revealSelected },
+        { label: 'Open selected folder', icon: 'external-link', disabled: !selectedNode(), action: openSelected },
+        { divider: true },
+        { label: 'Clear extension filter', icon: 'eraser', disabled: !(state.highlightExtension || state.pendingExtension), action: clearHighlight }
+      ],
+      view: [
+        { label: 'Directory tree', icon: 'folder-tree', checked: state.currentTab === 'all', action: () => switchTab('all') },
+        { label: 'Largest files', icon: 'list-ordered', checked: state.currentTab === 'largest', action: () => switchTab('largest') },
+        { divider: true },
+        { label: 'Expand root folders', icon: 'layers', disabled: state.rootId === null, action: () => state.rootId !== null && expandSubtree(state.rootId, 1) },
+        { label: 'Collapse tree to root', icon: 'minimize-2', disabled: state.rootId === null, action: collapseAllToRoot },
+        { divider: true },
+        { label: 'Zoom to selected directory', icon: 'zoom-in', action: () => selectDirectory(state.selectedId) },
+        { label: 'Zoom out', icon: 'zoom-out', shortcut: 'Esc', disabled: !state.canZoomOut, action: () => state.treebox?.zoomOut() },
+        { label: 'Treemap settings', icon: 'sliders-horizontal', action: toggleOptions }
+      ],
+      tools: [
+        { label: 'Use allocated file size', icon: 'database', checked: !state.settings.logical, action: () => setLogicalMetric(false) },
+        { label: 'Use logical file size', icon: 'ruler', checked: state.settings.logical, action: () => setLogicalMetric(true) },
+        { divider: true },
+        { label: 'Reset panel layout', icon: 'rotate-ccw', action: resetSplitLayout },
+        { label: 'Keyboard shortcuts', icon: 'keyboard', shortcut: '?', action: openShortcutsModal }
+      ],
+      help: [
+        { label: 'Keyboard & Treebox controls', icon: 'mouse-pointer-2', shortcut: '?', action: openShortcutsModal },
+        { label: 'About DiskScope', icon: 'info', action: () => window.diskScope.showAbout() }
+      ]
+    };
+  }
+
+  function openShortcutsModal() {
+    closeAllPopovers();
+    $('#shortcuts-modal').classList.remove('hidden');
+    refreshIcons();
+  }
+
+  function closeShortcutsModal() {
+    $('#shortcuts-modal').classList.add('hidden');
   }
 
   function revealSelected() {
@@ -920,6 +1538,28 @@
     document.querySelectorAll('.menu-button').forEach((button) => button.classList.remove('open'));
   }
 
+  function closeContextMenu() {
+    $('#context-menu').classList.add('hidden');
+  }
+
+  function closeRootsPopover() {
+    $('#roots-popover').classList.add('hidden');
+    $('#roots-button').setAttribute('aria-expanded', 'false');
+  }
+
+  function closeOptionsPopover() {
+    $('#treemap-options').classList.add('hidden');
+    $('#treemap-settings-button').classList.remove('active');
+    $('#treemap-settings-button').setAttribute('aria-expanded', 'false');
+  }
+
+  function closeAllPopovers() {
+    closeMenus();
+    closeContextMenu();
+    closeRootsPopover();
+    closeOptionsPopover();
+  }
+
   function openMenu(button) {
     const name = button.dataset.menu;
     const popover = $('#menu-popover');
@@ -927,26 +1567,184 @@
       closeMenus();
       return;
     }
-    closeMenus();
-    $('#treemap-options').classList.add('hidden');
+    closeAllPopovers();
+    const items = getMenuDefinitions()[name] || [];
     popover.dataset.menu = name;
     popover.style.left = `${button.offsetLeft}px`;
-    popover.innerHTML = menuDefinitions[name].map((item, index) => item.divider
+    popover.innerHTML = items.map((item, index) => item.divider
       ? '<div class="menu-divider"></div>'
-      : `<button role="menuitem" data-menu-index="${index}"><i data-lucide="${item.icon}"></i><span>${item.label}</span>${item.shortcut ? `<span class="shortcut">${item.shortcut}</span>` : ''}</button>`).join('');
+      : `<button role="menuitem" data-menu-index="${index}"${item.disabled ? ' disabled' : ''}>${item.checked !== undefined ? `<span class="menu-check">${item.checked ? '<i data-lucide="check"></i>' : ''}</span>` : `<i data-lucide="${item.icon}"></i>`}<span>${escapeHtml(item.label)}</span>${item.shortcut ? `<span class="shortcut">${escapeHtml(item.shortcut)}</span>` : ''}</button>`).join('');
     popover.classList.remove('hidden');
     button.classList.add('open');
     popover.querySelectorAll('[data-menu-index]').forEach((entry) => entry.addEventListener('click', () => {
-      const item = menuDefinitions[name][Number(entry.dataset.menuIndex)];
+      const item = items[Number(entry.dataset.menuIndex)];
       closeMenus();
-      item.action?.();
+      if (!item.disabled) item.action?.();
     }));
     refreshIcons();
   }
 
+  function showContextMenu(clientX, clientY, items) {
+    closeAllPopovers();
+    hideTreemapTooltip();
+    const menu = $('#context-menu');
+    menu.innerHTML = items.map((item, index) => {
+      if (item.divider) return '<div class="menu-divider"></div>';
+      if (item.heading) return `<div class="menu-section-label">${escapeHtml(item.heading)}</div>`;
+      return `<button role="menuitem" data-ctx-index="${index}"${item.disabled ? ' disabled' : ''}><i data-lucide="${item.icon}"></i><span>${escapeHtml(item.label)}</span>${item.shortcut ? `<span class="shortcut">${escapeHtml(item.shortcut)}</span>` : ''}</button>`;
+    }).join('');
+    menu.classList.remove('hidden');
+    refreshIcons();
+    const margin = 8;
+    const left = Math.min(clientX, window.innerWidth - menu.offsetWidth - margin);
+    const top = Math.min(clientY, window.innerHeight - menu.offsetHeight - margin);
+    menu.style.left = `${Math.max(margin, left)}px`;
+    menu.style.top = `${Math.max(margin, top)}px`;
+    menu.querySelectorAll('[data-ctx-index]').forEach((entry) => entry.addEventListener('click', () => {
+      const item = items[Number(entry.dataset.ctxIndex)];
+      closeContextMenu();
+      if (!item.disabled) item.action?.();
+    }));
+  }
+
   function toggleOptions() {
-    closeMenus();
-    $('#treemap-options').classList.toggle('hidden');
+    const popover = $('#treemap-options');
+    const opening = popover.classList.contains('hidden');
+    closeAllPopovers();
+    if (opening) {
+      popover.classList.remove('hidden');
+      $('#treemap-settings-button').classList.add('active');
+      $('#treemap-settings-button').setAttribute('aria-expanded', 'true');
+      refreshIcons();
+    }
+  }
+
+  function toggleRootsPopover() {
+    const popover = $('#roots-popover');
+    const opening = popover.classList.contains('hidden');
+    closeAllPopovers();
+    if (!opening) return;
+    const sections = [];
+    if (state.roots.length) {
+      sections.push('<div class="roots-heading">Locations</div>');
+      for (const root of state.roots) {
+        const icon = root.path === state.home ? 'home' : 'hard-drive';
+        sections.push(`<button type="button" role="menuitem" data-root-path="${escapeHtml(root.path)}"><i data-lucide="${icon}"></i><span class="root-item-copy"><span class="root-item-name">${escapeHtml(root.name)}</span><span class="root-item-path">${escapeHtml(root.path)}</span></span></button>`);
+      }
+    }
+    const recentList = state.recents.filter((entry) => !state.roots.some((root) => root.path === entry));
+    if (recentList.length) {
+      if (sections.length) sections.push('<div class="roots-divider"></div>');
+      sections.push('<div class="roots-heading">Recent Folders</div>');
+      for (const dir of recentList) {
+        const label = dir.split(/[\\/]/).filter(Boolean).pop() || dir;
+        sections.push(`<button type="button" role="menuitem" data-root-path="${escapeHtml(dir)}"><i data-lucide="folder"></i><span class="root-item-copy"><span class="root-item-name">${escapeHtml(label)}</span><span class="root-item-path">${escapeHtml(dir)}</span></span></button>`);
+      }
+    }
+    if (!sections.length) {
+      sections.push('<div class="roots-heading">No saved locations</div>');
+    }
+    popover.innerHTML = sections.join('');
+    popover.classList.remove('hidden');
+    $('#roots-button').setAttribute('aria-expanded', 'true');
+    popover.querySelectorAll('[data-root-path]').forEach((entry) => entry.addEventListener('click', () => {
+      closeRootsPopover();
+      startScan(entry.dataset.rootPath);
+    }));
+    refreshIcons();
+  }
+
+  // Draggable splitters with persistence
+  function applySavedLayout() {
+    const layout = loadStorage(STORAGE_LAYOUT_KEY, null);
+    if (!layout) return;
+    if (Number.isFinite(layout.upperRatio) && layout.upperRatio >= 0.22 && layout.upperRatio <= 0.78) {
+      $('#upper-panes').style.flexBasis = `${(layout.upperRatio * 100).toFixed(2)}%`;
+    }
+    if (Number.isFinite(layout.extWidth) && layout.extWidth >= 280 && layout.extWidth <= 700) {
+      $('.extension-panel').style.flexBasis = `${Math.round(layout.extWidth)}px`;
+    }
+  }
+
+  function resetSplitLayout() {
+    $('#upper-panes').style.flexBasis = '';
+    $('.extension-panel').style.flexBasis = '';
+    saveStorage(STORAGE_LAYOUT_KEY, {});
+    requestAnimationFrame(() => {
+      state.treebox?.resize();
+      renderDirectoryRows();
+      renderExtensions();
+    });
+    showToast('Panel layout reset', 1600);
+  }
+
+  function bindSplitters() {
+    const hSplitter = $('#h-splitter');
+    const vSplitter = $('#v-splitter');
+    const workspace = $('#workspace');
+    const upperPanes = $('#upper-panes');
+    const extPanel = $('.extension-panel');
+
+    hSplitter.addEventListener('pointerdown', (event) => {
+      event.preventDefault();
+      hSplitter.classList.add('dragging');
+      document.body.classList.add('resizing-row');
+      hSplitter.setPointerCapture(event.pointerId);
+      const rect = workspace.getBoundingClientRect();
+      const onMove = (moveEvent) => {
+        const available = Math.max(1, rect.height - 14);
+        const y = moveEvent.clientY - rect.top - 7;
+        const clamped = Math.max(190, Math.min(available - 210, y));
+        const ratio = clamped / available;
+        upperPanes.style.flexBasis = `${(ratio * 100).toFixed(2)}%`;
+        renderDirectoryRows();
+        renderExtensions();
+        state.treebox?.resize();
+      };
+      const onUp = () => {
+        hSplitter.classList.remove('dragging');
+        document.body.classList.remove('resizing-row');
+        hSplitter.removeEventListener('pointermove', onMove);
+        hSplitter.removeEventListener('pointerup', onUp);
+        hSplitter.removeEventListener('pointercancel', onUp);
+        const ratio = upperPanes.getBoundingClientRect().height / Math.max(1, workspace.getBoundingClientRect().height - 14);
+        const saved = loadStorage(STORAGE_LAYOUT_KEY, {});
+        saveStorage(STORAGE_LAYOUT_KEY, { ...saved, upperRatio: ratio });
+        state.treebox?.resize();
+      };
+      hSplitter.addEventListener('pointermove', onMove);
+      hSplitter.addEventListener('pointerup', onUp);
+      hSplitter.addEventListener('pointercancel', onUp);
+    });
+    hSplitter.addEventListener('dblclick', resetSplitLayout);
+
+    vSplitter.addEventListener('pointerdown', (event) => {
+      event.preventDefault();
+      vSplitter.classList.add('dragging');
+      document.body.classList.add('resizing-col');
+      vSplitter.setPointerCapture(event.pointerId);
+      const rect = upperPanes.getBoundingClientRect();
+      const onMove = (moveEvent) => {
+        const rightWidth = rect.right - moveEvent.clientX - 4;
+        const clamped = Math.max(280, Math.min(rect.width - 370, rightWidth));
+        extPanel.style.flexBasis = `${Math.round(clamped)}px`;
+        renderDirectoryRows();
+        renderExtensions();
+      };
+      const onUp = () => {
+        vSplitter.classList.remove('dragging');
+        document.body.classList.remove('resizing-col');
+        vSplitter.removeEventListener('pointermove', onMove);
+        vSplitter.removeEventListener('pointerup', onUp);
+        vSplitter.removeEventListener('pointercancel', onUp);
+        const saved = loadStorage(STORAGE_LAYOUT_KEY, {});
+        saveStorage(STORAGE_LAYOUT_KEY, { ...saved, extWidth: extPanel.getBoundingClientRect().width });
+      };
+      vSplitter.addEventListener('pointermove', onMove);
+      vSplitter.addEventListener('pointerup', onUp);
+      vSplitter.addEventListener('pointercancel', onUp);
+    });
+    vSplitter.addEventListener('dblclick', resetSplitLayout);
   }
 
   function bindEvents() {
@@ -956,21 +1754,109 @@
     $('#stop-button').addEventListener('click', cancelScan);
     $('#up-button').addEventListener('click', parentDirectory);
     $('#scan-button').addEventListener('click', () => startScan($('#path-input').value));
+    $('#roots-button').addEventListener('click', (event) => {
+      event.stopPropagation();
+      toggleRootsPopover();
+    });
     $('#path-input').addEventListener('keydown', (event) => {
       if (event.key === 'Enter') { event.preventDefault(); startScan(event.target.value); }
       event.stopPropagation();
     });
+    $('#metric-allocated').addEventListener('click', () => setLogicalMetric(false));
+    $('#metric-logical').addEventListener('click', () => setLogicalMetric(true));
     $('#all-files-tab').addEventListener('click', () => switchTab('all'));
     $('#largest-files-tab').addEventListener('click', () => switchTab('largest'));
     $('#zoom-out-button').addEventListener('click', () => state.treebox?.zoomOut());
     $('#zoom-in-button').addEventListener('click', () => selectDirectory(state.selectedId));
-    $('#treemap-settings-button').addEventListener('click', toggleOptions);
+    $('#treemap-settings-button').addEventListener('click', (event) => {
+      event.stopPropagation();
+      toggleOptions();
+    });
+    $('#reset-options-button').addEventListener('click', resetSettings);
     $('#clear-selection').addEventListener('click', clearHighlight);
+    $('#selection-path').addEventListener('click', () => copyPath($('#selection-path').textContent));
+    $('#shortcuts-button').addEventListener('click', openShortcutsModal);
+    $('#shortcuts-close').addEventListener('click', closeShortcutsModal);
+    $('#shortcuts-modal').addEventListener('click', (event) => {
+      if (event.target === $('#shortcuts-modal')) closeShortcutsModal();
+    });
+
+    // Inline quick filters
+    $('#tree-filter-input').addEventListener('input', (event) => {
+      state.treeQuery = event.target.value;
+      $('#tree-filter-clear').classList.toggle('hidden', !state.treeQuery);
+      if (state.currentTab === 'largest') renderLargest();
+      else {
+        $('#directory-scroll').scrollTop = 0;
+        renderDirectoryRows();
+      }
+    });
+    $('#tree-filter-input').addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && state.treeQuery) {
+        event.preventDefault();
+        state.treeQuery = '';
+        event.target.value = '';
+        $('#tree-filter-clear').classList.add('hidden');
+        if (state.currentTab === 'largest') renderLargest();
+        else renderDirectoryRows();
+      }
+      event.stopPropagation();
+    });
+    $('#tree-filter-clear').addEventListener('click', () => {
+      state.treeQuery = '';
+      $('#tree-filter-input').value = '';
+      $('#tree-filter-clear').classList.add('hidden');
+      if (state.currentTab === 'largest') renderLargest();
+      else renderDirectoryRows();
+      $('#tree-filter-input').focus();
+    });
+
+    $('#extension-filter-input').addEventListener('input', (event) => {
+      state.extensionQuery = event.target.value;
+      $('#extension-filter-clear').classList.toggle('hidden', !state.extensionQuery);
+      $('#extension-scroll').scrollTop = 0;
+      renderExtensions();
+    });
+    $('#extension-filter-input').addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && state.extensionQuery) {
+        event.preventDefault();
+        state.extensionQuery = '';
+        event.target.value = '';
+        $('#extension-filter-clear').classList.add('hidden');
+        renderExtensions();
+      }
+      event.stopPropagation();
+    });
+    $('#extension-filter-clear').addEventListener('click', () => {
+      state.extensionQuery = '';
+      $('#extension-filter-input').value = '';
+      $('#extension-filter-clear').classList.add('hidden');
+      renderExtensions();
+      $('#extension-filter-input').focus();
+    });
+
+    // Composition stacked bar clicks
+    $('#extension-bar').addEventListener('click', (event) => {
+      const seg = event.target.closest('[data-bar-ext]');
+      if (seg) selectExtension(seg.dataset.barExt);
+    });
+
+    // Selection detail quick action buttons
+    $('#extension-detail').addEventListener('click', (event) => {
+      const btn = event.target.closest('[data-detail-action]');
+      if (!btn) return;
+      const action = btn.dataset.detailAction;
+      if (action === 'reveal') revealSelected();
+      else if (action === 'copy') copyPath(selectedNode()?.path);
+      else if (action === 'largest') switchTab('largest');
+    });
+
     $('#breadcrumb').addEventListener('click', (event) => {
       const button = event.target.closest('[data-breadcrumb]');
       if (button) selectDirectory(Number(button.dataset.breadcrumb));
     });
 
+    // Directory table interactions
     $('#directory-rows').addEventListener('click', (event) => {
       const toggle = event.target.closest('[data-toggle]');
       if (toggle) {
@@ -992,7 +1878,41 @@
         renderDirectoryRows();
       }
     });
+    $('#directory-rows').addEventListener('contextmenu', (event) => {
+      const row = event.target.closest('[data-id]');
+      if (!row) return;
+      event.preventDefault();
+      const id = Number(row.dataset.id);
+      const node = state.nodes.get(id);
+      if (!node) return;
+      selectDirectory(id, { zoom: false });
+      const expanded = state.expanded.has(id);
+      const hasChildren = visibleChildren(node).length > 0;
+      const searching = Boolean(state.treeQuery.trim());
+      const item = state.treeItems.get(id);
+      const menuItems = [
+        { heading: node.name },
+        { label: 'Zoom into treemap', icon: 'zoom-in', disabled: !(item && item.children && item.children.length), action: () => selectDirectory(id) },
+        { label: 'Scan folder as root', icon: 'scan-search', disabled: node.id === state.rootId, action: () => startScan(node.path) }
+      ];
+      if (!searching) {
+        menuItems.push(
+          { divider: true },
+          { label: expanded ? 'Collapse folder' : 'Expand folder', icon: expanded ? 'minimize-2' : 'maximize-2', disabled: !hasChildren, action: () => { if (expanded) state.expanded.delete(id); else state.expanded.add(id); renderDirectoryRows(); } },
+          { label: 'Expand subtree', icon: 'layers', disabled: !hasChildren, action: () => expandSubtree(id, 3) }
+        );
+      }
+      menuItems.push(
+        { divider: true },
+        { label: 'Reveal in file manager', icon: 'folder-search', action: () => window.diskScope.reveal(node.path).catch((e) => showToast(e.message)) },
+        { label: 'Open folder', icon: 'external-link', action: () => window.diskScope.open(node.path).then((e) => { if (e) showToast(e); }) },
+        { label: 'Copy full path', icon: 'copy', shortcut: 'Ctrl+C', action: () => copyPath(node.path) }
+      );
+      showContextMenu(event.clientX, event.clientY, menuItems);
+    });
     $('#directory-scroll').addEventListener('scroll', renderDirectoryRows, { passive: true });
+
+    // Extension table interactions
     $('#extension-rows').addEventListener('pointerdown', (event) => {
       if (event.button !== 0 || event.pointerType === 'touch') return;
       const row = event.target.closest('[data-extension]');
@@ -1011,10 +1931,26 @@
       event.preventDefault();
       selectExtension(row.dataset.extension);
     });
+    $('#extension-rows').addEventListener('contextmenu', (event) => {
+      const row = event.target.closest('[data-extension]');
+      if (!row) return;
+      event.preventDefault();
+      const ext = row.dataset.extension;
+      const active = state.highlightExtension === ext;
+      showContextMenu(event.clientX, event.clientY, [
+        { heading: displayExtension(ext) },
+        { label: active ? 'Clear extension filter' : `Filter by ${displayExtension(ext)}`, icon: active ? 'eraser' : 'filter', action: () => selectExtension(ext, true) },
+        { label: `Show largest ${displayExtension(ext)} files`, icon: 'list-ordered', action: () => { if (!active) selectExtension(ext, false); switchTab('largest'); } }
+      ]);
+    });
     $('#extension-scroll').addEventListener('scroll', renderExtensions, { passive: true });
+
+    // Largest files table interactions
     $('#largest-rows').addEventListener('click', (event) => {
       const row = event.target.closest('[data-path]');
       if (!row) return;
+      state.selectedLargestPath = row.dataset.path;
+      renderLargest();
       const separator = Math.max(row.dataset.path.lastIndexOf('/'), row.dataset.path.lastIndexOf('\\'));
       const parent = row.dataset.path.slice(0, separator);
       const id = state.nodePaths.get(parent);
@@ -1025,51 +1961,217 @@
       const row = event.target.closest('[data-path]');
       if (row) window.diskScope.open(row.dataset.path).then((error) => { if (error) showToast(error); });
     });
-    $('#treemap').addEventListener('click', (event) => {
+    $('#largest-rows').addEventListener('contextmenu', (event) => {
+      const row = event.target.closest('[data-path]');
+      if (!row) return;
+      event.preventDefault();
+      const filePath = row.dataset.path;
+      const ext = row.dataset.extension;
+      state.selectedLargestPath = filePath;
+      renderLargest();
+      const separator = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'));
+      const parent = filePath.slice(0, separator);
+      const parentId = state.nodePaths.get(parent);
+      const filename = filePath.slice(separator + 1);
+      showContextMenu(event.clientX, event.clientY, [
+        { heading: filename },
+        { label: 'Open file', icon: 'external-link', action: () => window.diskScope.open(filePath).then((e) => { if (e) showToast(e); }) },
+        { label: 'Reveal in file manager', icon: 'folder-search', action: () => window.diskScope.reveal(filePath).catch((e) => showToast(e.message)) },
+        { divider: true },
+        { label: 'Locate parent folder', icon: 'folder-tree', disabled: parentId === undefined, action: () => { switchTab('all'); if (parentId !== undefined) selectDirectory(parentId); } },
+        { label: `Filter by ${displayExtension(ext)}`, icon: 'filter', action: () => selectExtension(ext, false) },
+        { divider: true },
+        { label: 'Copy full path', icon: 'copy', action: () => copyPath(filePath) }
+      ]);
+    });
+
+    // Treemap interactions & tooltip tracking
+    const treemapEl = $('#treemap');
+    treemapEl.addEventListener('pointerenter', () => {
+      state.pointerInTreemap = true;
+    });
+    treemapEl.addEventListener('pointermove', (event) => {
+      const rect = treemapEl.getBoundingClientRect();
+      state.pointerInTreemap = true;
+      state.pointerPos = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+      if (state.hoverItem && !state.pointerDragging) {
+        if ($('#treemap-tooltip').classList.contains('hidden')) renderTreemapTooltip(state.hoverItem);
+        else positionTreemapTooltip();
+      }
+    });
+    treemapEl.addEventListener('pointerdown', (event) => {
+      if (event.button === 0) {
+        state.pointerDragging = true;
+        hideTreemapTooltip();
+      }
+    });
+    window.addEventListener('pointerup', () => {
+      state.pointerDragging = false;
+    });
+    treemapEl.addEventListener('pointerleave', () => {
+      state.pointerInTreemap = false;
+      hideTreemapTooltip();
+    });
+    treemapEl.addEventListener('click', (event) => {
       if ((event.ctrlKey || event.metaKey) || !state.hoverItem) return;
       const item = state.hoverItem;
       if (item.kind === 'extension') {
         state.selectedId = item.nodeId;
         selectExtension(item.extension, false);
-      } else selectDirectory(item.nodeId, { zoom: false });
+      } else {
+        selectDirectory(item.nodeId, { zoom: false });
+      }
+    });
+    treemapEl.addEventListener('contextmenu', (event) => {
+      if (!state.hoverItem) return;
+      event.preventDefault();
+      const item = state.hoverItem;
+      const node = state.nodes.get(item.nodeId);
+      if (!node) return;
+      if (item.kind === 'extension') {
+        const active = state.highlightExtension === item.extension;
+        showContextMenu(event.clientX, event.clientY, [
+          { heading: `${displayExtension(item.extension)} in ${node.name}` },
+          { label: active ? 'Clear extension filter' : `Filter by ${displayExtension(item.extension)}`, icon: active ? 'eraser' : 'filter', action: () => selectExtension(item.extension, true) },
+          { label: 'Zoom out', icon: 'zoom-out', disabled: !state.canZoomOut, action: () => state.treebox?.zoomOut() },
+          { divider: true },
+          { label: 'Reveal folder in file manager', icon: 'folder-search', action: () => window.diskScope.reveal(node.path).catch((e) => showToast(e.message)) },
+          { label: 'Open folder', icon: 'external-link', action: () => window.diskScope.open(node.path).then((e) => { if (e) showToast(e); }) },
+          { label: 'Copy folder path', icon: 'copy', action: () => copyPath(node.path) }
+        ]);
+      } else {
+        showContextMenu(event.clientX, event.clientY, [
+          { heading: node.name },
+          { label: 'Zoom in', icon: 'zoom-in', disabled: !(item.children && item.children.length), action: () => selectDirectory(node.id) },
+          { label: 'Zoom out', icon: 'zoom-out', disabled: !state.canZoomOut, action: () => state.treebox?.zoomOut() },
+          { label: 'Scan folder as root', icon: 'scan-search', disabled: node.id === state.rootId, action: () => startScan(node.path) },
+          { divider: true },
+          { label: 'Reveal in file manager', icon: 'folder-search', action: () => window.diskScope.reveal(node.path).catch((e) => showToast(e.message)) },
+          { label: 'Open folder', icon: 'external-link', action: () => window.diskScope.open(node.path).then((e) => { if (e) showToast(e); }) },
+          { label: 'Copy full path', icon: 'copy', action: () => copyPath(node.path) }
+        ]);
+      }
     });
 
+    // Sortable column headers
     document.querySelectorAll('[data-sort]').forEach((button) => button.addEventListener('click', () => {
       const key = button.dataset.sort;
-      if (key === 'proportion' || key === 'percentage') state.sortKey = key;
-      else if (state.sortKey === key) state.sortAscending = !state.sortAscending;
-      else { state.sortKey = key; state.sortAscending = key === 'name'; }
+      if (state.sortKey === key) state.sortAscending = !state.sortAscending;
+      else {
+        state.sortKey = key;
+        state.sortAscending = key === 'name';
+      }
       renderDirectoryRows();
     }));
 
-    $('#show-labels').addEventListener('change', (event) => { state.settings.labels = event.target.checked; scheduleTreeBuild(true); });
-    $('#show-frames').addEventListener('change', (event) => { state.settings.frames = event.target.checked; scheduleTreeBuild(true); });
-    $('#use-logical').addEventListener('change', (event) => {
-      state.settings.logical = event.target.checked;
-      sortExtensions();
-      scheduleTreeBuild(true);
-      scheduleUiUpdate();
-    });
-    $('#max-depth').addEventListener('change', (event) => { state.settings.maxDepth = Number(event.target.value); scheduleTreeBuild(true); });
+    document.querySelectorAll('[data-largest-sort]').forEach((button) => button.addEventListener('click', () => {
+      const key = button.dataset.largestSort;
+      if (state.largestSortKey === key) state.largestSortAscending = !state.largestSortAscending;
+      else {
+        state.largestSortKey = key;
+        state.largestSortAscending = key === 'name' || key === 'folder' || key === 'extension';
+      }
+      renderLargest();
+    }));
 
+    document.querySelectorAll('[data-ext-sort]').forEach((button) => button.addEventListener('click', () => {
+      const key = button.dataset.extSort;
+      if (state.extSortKey === key) state.extSortAscending = !state.extSortAscending;
+      else {
+        state.extSortKey = key;
+        state.extSortAscending = key === 'extension';
+      }
+      sortExtensions();
+      renderExtensions();
+    }));
+
+    // Treemap settings controls (live setStyle where possible!)
+    $('#show-labels').addEventListener('change', (event) => {
+      state.settings.labels = event.target.checked;
+      applyTreeboxStyleChange();
+    });
+    $('#show-frames').addEventListener('change', (event) => {
+      state.settings.frames = event.target.checked;
+      applyTreeboxStyleChange();
+    });
+    $('#rounded-tiles').addEventListener('change', (event) => {
+      state.settings.rounded = event.target.checked;
+      applyTreeboxStyleChange();
+    });
+    $('#skip-single-child').addEventListener('change', (event) => {
+      state.settings.skipSingleChild = event.target.checked;
+      applyTreeboxStyleChange();
+    });
+    $('#show-parts').addEventListener('change', (event) => {
+      state.settings.showParts = event.target.checked;
+      persistSettings();
+      scheduleTreeBuild(true);
+    });
+    $('#use-logical').addEventListener('change', (event) => setLogicalMetric(event.target.checked));
+    $('#max-depth').addEventListener('change', (event) => {
+      state.settings.maxDepth = Number(event.target.value);
+      persistSettings();
+      scheduleTreeBuild(true);
+    });
+
+    // Top menu bar & click-away dismissal
     document.querySelectorAll('.menu-button').forEach((button) => {
       button.addEventListener('click', (event) => { event.stopPropagation(); openMenu(button); });
       button.addEventListener('pointerenter', () => { if (!$('#menu-popover').classList.contains('hidden')) openMenu(button); });
     });
     document.addEventListener('click', (event) => {
       if (!event.target.closest('#menu-popover')) closeMenus();
-      if (!event.target.closest('#treemap-options') && !event.target.closest('#treemap-settings-button')) $('#treemap-options').classList.add('hidden');
+      if (!event.target.closest('#context-menu')) closeContextMenu();
+      if (!event.target.closest('#roots-popover') && !event.target.closest('#roots-button')) closeRootsPopover();
+      if (!event.target.closest('#treemap-options') && !event.target.closest('#treemap-settings-button')) closeOptionsPopover();
     });
 
+    // Global keyboard shortcuts
     document.addEventListener('keydown', (event) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'o') { event.preventDefault(); chooseDirectory(); return; }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+        event.preventDefault();
+        $('#tree-filter-input').focus();
+        $('#tree-filter-input').select();
+        return;
+      }
       if (event.key === 'F5') { event.preventDefault(); startScan(); return; }
       if (event.ctrlKey && event.key === '.') { event.preventDefault(); cancelScan(); return; }
-      if (event.key === 'Escape' && (!$('#menu-popover').classList.contains('hidden') || !$('#treemap-options').classList.contains('hidden'))) {
-        closeMenus(); $('#treemap-options').classList.add('hidden'); event.preventDefault(); return;
+      if (event.altKey && event.key === 'ArrowUp') { event.preventDefault(); parentDirectory(); return; }
+      if (event.key === 'Escape') {
+        if (!$('#shortcuts-modal').classList.contains('hidden')) {
+          closeShortcutsModal();
+          event.preventDefault();
+          return;
+        }
+        const anyPopoverOpen = !$('#menu-popover').classList.contains('hidden')
+          || !$('#treemap-options').classList.contains('hidden')
+          || !$('#context-menu').classList.contains('hidden')
+          || !$('#roots-popover').classList.contains('hidden');
+        if (anyPopoverOpen) {
+          closeAllPopovers();
+          event.preventDefault();
+          return;
+        }
       }
       if (event.target.closest('canvas, input, button, select')) return;
-      if (event.key === 'Escape') { state.treebox?.zoomOut(); return; }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'c' && !window.getSelection()?.toString()) {
+        const node = selectedNode();
+        if (node) {
+          event.preventDefault();
+          copyPath(node.path);
+          return;
+        }
+      }
+      if (event.key === '?') {
+        event.preventDefault();
+        openShortcutsModal();
+        return;
+      }
+      if (event.key === 'Escape' || event.key === 'Backspace') {
+        state.treebox?.zoomOut();
+        return;
+      }
       const currentIndex = state.visibleRows.findIndex((node) => node.id === state.selectedId);
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault();
@@ -1089,10 +2191,29 @@
         else if (node.parentId !== null) selectDirectory(node.parentId, { zoom: false });
         renderDirectoryRows();
       } else if (event.key === 'Enter' && state.selectedId !== null) {
-        event.preventDefault(); selectDirectory(state.selectedId);
+        event.preventDefault();
+        selectDirectory(state.selectedId);
       }
     });
-    window.addEventListener('resize', () => { renderDirectoryRows(); renderExtensions(); });
+
+    window.addEventListener('resize', () => {
+      renderDirectoryRows();
+      renderExtensions();
+    });
+
+    // Keep Treebox backing store crisp across display DPI changes.
+    let dpiQuery = null;
+    const watchDpi = () => {
+      if (dpiQuery) dpiQuery.onchange = null;
+      dpiQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+      dpiQuery.onchange = () => {
+        state.treebox?.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        watchDpi();
+      };
+    };
+    watchDpi();
+
+    bindSplitters();
   }
 
   async function updateMemory() {
@@ -1114,6 +2235,15 @@
   }
 
   async function initialize() {
+    const savedSettings = loadStorage(STORAGE_SETTINGS_KEY, null);
+    if (savedSettings && typeof savedSettings === 'object') {
+      state.settings = { ...DEFAULT_SETTINGS, ...savedSettings };
+    }
+    const savedRecents = loadStorage(STORAGE_RECENTS_KEY, []);
+    if (Array.isArray(savedRecents)) state.recents = savedRecents.filter((entry) => typeof entry === 'string').slice(0, 6);
+
+    applySavedLayout();
+    syncSettingsInputs();
     refreshIcons();
     bindEvents();
     window.diskScope.onScanBatch(applyBatch);
@@ -1121,6 +2251,8 @@
     try {
       const initial = await window.diskScope.getInitialState();
       state.directory = initial.directory;
+      state.home = initial.home || '';
+      state.roots = Array.isArray(initial.roots) ? initial.roots : [];
       state.screenshotMode = initial.screenshotMode;
       $('#path-input').value = initial.directory;
       $('#path-input').title = `${initial.platform} · ${initial.cpus} logical processors`;
@@ -1129,7 +2261,7 @@
       setInterval(updateMemory, 5000);
       animateScreenshot();
     } catch (error) {
-      setStatus('Startup error', 'circle-alert');
+      setStatus('Startup error', 'circle-alert', 'error');
       showToast(error.message, 10000);
     }
   }

@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, ipcMain, dialog, shell, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, clipboard } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -179,7 +179,7 @@ function createWindow() {
     show: false,
     title: 'DiskScope',
     icon: path.join(__dirname, 'assets', 'icon.png'),
-    backgroundColor: '#111419',
+    backgroundColor: '#0d1015',
     autoHideMenuBar: true,
     focusable: !screenshotMode || process.platform !== 'win32',
     skipTaskbar: screenshotMode,
@@ -224,6 +224,10 @@ app.whenReady().then(() => {
     return true;
   });
   ipcMain.handle('file:open', async (_event, target) => shell.openPath(validTarget(target)));
+  ipcMain.handle('clipboard:write', (_event, text) => {
+    clipboard.writeText(String(text || ''));
+    return true;
+  });
   ipcMain.handle('app:about', async () => {
     if (!mainWindow) return;
     await dialog.showMessageBox(mainWindow, {

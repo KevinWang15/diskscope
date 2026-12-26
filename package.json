@@ -17,7 +17,7 @@
     "dist:linux": "electron-builder --linux"
   },
   "dependencies": {
-    "@kevinwang15/treebox": "^0.4.0",
+    "@kevinwang15/treebox": "^0.6.0",
     "koffi": "^2.15.0",
     "lucide": "^0.468.0"
   },

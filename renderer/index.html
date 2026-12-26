@@ -16,95 +16,246 @@
         <div class="menu-root"><button class="menu-button" data-menu="view">View</button></div>
         <div class="menu-root"><button class="menu-button" data-menu="tools">Tools</button></div>
         <div class="menu-root"><button class="menu-button" data-menu="help">Help</button></div>
-        <span class="brand"><img class="brand-logo" src="../assets/icon.png" alt=""> DiskScope</span>
+        <span class="brand"><img class="brand-logo" src="../assets/icon.png" alt=""> <span>DiskScope</span></span>
       </nav>
       <div id="menu-popover" class="menu-popover hidden" role="menu"></div>
+
       <div class="toolbar" role="toolbar" aria-label="Scan tools">
-        <button id="open-button" class="tool-button" title="Open folder (Ctrl+O)"><i data-lucide="folder-open"></i><span>Open</span></button>
-        <button id="refresh-button" class="tool-button icon-only" title="Rescan current folder (F5)"><i data-lucide="refresh-cw"></i></button>
-        <button id="stop-button" class="tool-button icon-only" title="Stop scan" disabled><i data-lucide="square"></i></button>
-        <button id="up-button" class="tool-button icon-only" title="Go to parent folder"><i data-lucide="arrow-up"></i></button>
-        <span class="toolbar-separator"></span>
-        <div class="location-field">
-          <i data-lucide="hard-drive"></i>
-          <input id="path-input" type="text" spellcheck="false" aria-label="Folder to analyze" placeholder="Choose a folder to analyze">
-          <button id="scan-button" title="Analyze the entered folder"><i data-lucide="play"></i><span>Scan</span></button>
+        <div class="toolbar-group">
+          <button id="open-button" class="tool-button primary-tool" title="Open folder (Ctrl+O)"><i data-lucide="folder-open"></i><span>Open</span></button>
+          <button id="refresh-button" class="tool-button icon-only" title="Rescan current folder (F5)" aria-label="Rescan current folder"><i data-lucide="refresh-cw"></i></button>
+          <button id="stop-button" class="tool-button icon-only danger-tool" title="Stop scan (Ctrl+.)" aria-label="Stop scan" disabled><i data-lucide="square"></i></button>
+          <button id="up-button" class="tool-button icon-only" title="Scan parent folder (Alt+Up)" aria-label="Go to parent folder"><i data-lucide="arrow-up"></i></button>
         </div>
-        <span class="toolbar-separator"></span>
-        <button id="zoom-out-button" class="tool-button icon-only" title="Zoom out of treemap (Escape)"><i data-lucide="zoom-out"></i></button>
-        <button id="zoom-in-button" class="tool-button icon-only" title="Zoom to selected directory"><i data-lucide="zoom-in"></i></button>
-        <button id="treemap-settings-button" class="tool-button" title="Treemap settings"><i data-lucide="sliders-horizontal"></i><span>Treemap</span></button>
+
+        <div class="location-wrap">
+          <div class="location-field">
+            <button id="roots-button" class="location-roots-btn" type="button" title="Quick locations &amp; recent folders" aria-label="Quick locations and recent folders" aria-haspopup="true" aria-expanded="false">
+              <i data-lucide="hard-drive"></i>
+              <i data-lucide="chevron-down" class="chevron-mini"></i>
+            </button>
+            <input id="path-input" type="text" spellcheck="false" aria-label="Folder to analyze" placeholder="Enter or choose a folder path to analyze…">
+            <button id="scan-button" class="scan-action-btn" title="Analyze the entered folder"><i data-lucide="play"></i><span>Scan</span></button>
+          </div>
+          <div id="roots-popover" class="roots-popover hidden" role="menu" aria-label="Quick locations"></div>
+        </div>
+
+        <div class="toolbar-right">
+          <div class="segmented-control" role="group" aria-label="Size metric">
+            <button id="metric-allocated" class="seg-btn active" type="button" title="Show disk-allocated size (blocks)">Allocated</button>
+            <button id="metric-logical" class="seg-btn" type="button" title="Show logical byte length">Logical</button>
+          </div>
+          <span class="toolbar-separator"></span>
+          <div class="toolbar-group">
+            <button id="zoom-out-button" class="tool-button icon-only" title="Zoom out of treemap (Escape)" aria-label="Zoom out of treemap" disabled><i data-lucide="zoom-out"></i></button>
+            <button id="zoom-in-button" class="tool-button icon-only" title="Zoom treemap to selected directory (Enter)" aria-label="Zoom to selected directory"><i data-lucide="zoom-in"></i></button>
+            <button id="treemap-settings-button" class="tool-button" title="Treemap display settings" aria-haspopup="true" aria-expanded="false"><i data-lucide="sliders-horizontal"></i><span>Treemap</span></button>
+          </div>
+        </div>
       </div>
-      <div id="treemap-options" class="options-popover hidden">
-        <label class="option-heading">Treemap display</label>
-        <label><input id="show-labels" type="checkbox" checked> Show file labels</label>
-        <label><input id="show-frames" type="checkbox"> Emphasize directory frames</label>
-        <label><input id="use-logical" type="checkbox"> Use logical size instead of allocated size</label>
-        <label>Maximum depth <select id="max-depth"><option>3</option><option>4</option><option>5</option><option selected>6</option><option>8</option><option>12</option></select></label>
+
+      <div id="treemap-options" class="options-popover hidden" role="dialog" aria-label="Treemap display settings">
+        <div class="option-heading">
+          <span>Treemap Display</span>
+          <button id="reset-options-button" class="option-reset-btn" type="button" title="Reset display settings to defaults"><i data-lucide="rotate-ccw"></i> Reset</button>
+        </div>
+        <label class="toggle-row">
+          <span class="toggle-copy">
+            <strong>Show tile labels</strong>
+            <small>Display directory and extension names on blocks</small>
+          </span>
+          <span class="switch"><input id="show-labels" type="checkbox" checked><span class="switch-track"></span></span>
+        </label>
+        <label class="toggle-row">
+          <span class="toggle-copy">
+            <strong>File-type breakdown bars</strong>
+            <small>Color folder blocks by their extension composition</small>
+          </span>
+          <span class="switch"><input id="show-parts" type="checkbox" checked><span class="switch-track"></span></span>
+        </label>
+        <label class="toggle-row">
+          <span class="toggle-copy">
+            <strong>Peek past single-child folders</strong>
+            <small>Skip redundant single-child veils to show nested splits</small>
+          </span>
+          <span class="switch"><input id="skip-single-child" type="checkbox" checked><span class="switch-track"></span></span>
+        </label>
+        <label class="toggle-row">
+          <span class="toggle-copy">
+            <strong>Emphasize directory frames</strong>
+            <small>Increase spacing between sibling blocks</small>
+          </span>
+          <span class="switch"><input id="show-frames" type="checkbox"><span class="switch-track"></span></span>
+        </label>
+        <label class="toggle-row">
+          <span class="toggle-copy">
+            <strong>Rounded tiles</strong>
+            <small>Soften block corners in the treemap</small>
+          </span>
+          <span class="switch"><input id="rounded-tiles" type="checkbox" checked><span class="switch-track"></span></span>
+        </label>
+        <div class="option-divider"></div>
+        <label class="toggle-row">
+          <span class="toggle-copy">
+            <strong>Use logical file size</strong>
+            <small>Measure apparent byte length instead of allocated blocks</small>
+          </span>
+          <span class="switch"><input id="use-logical" type="checkbox"><span class="switch-track"></span></span>
+        </label>
+        <label class="select-row">
+          <span class="toggle-copy">
+            <strong>Maximum depth</strong>
+            <small>Hierarchy levels drawn in the treemap</small>
+          </span>
+          <select id="max-depth">
+            <option value="3">3 levels</option>
+            <option value="4">4 levels</option>
+            <option value="5">5 levels</option>
+            <option value="6" selected>6 levels</option>
+            <option value="8">8 levels</option>
+            <option value="12">12 levels</option>
+          </select>
+        </label>
       </div>
     </header>
 
-    <main class="workspace">
-      <section class="upper-panes">
+    <main id="workspace" class="workspace">
+      <section id="upper-panes" class="upper-panes">
         <section class="panel directory-panel" aria-label="Directory analysis">
           <div class="panel-tabs">
             <button id="all-files-tab" class="panel-tab active" title="Directory tree"><i data-lucide="folder-tree"></i> <span id="all-files-label">All Files</span></button>
             <button id="largest-files-tab" class="panel-tab" title="Largest files in this scan"><i data-lucide="list-ordered"></i> <span id="largest-files-label">Largest Files</span></button>
+            <div class="inline-search" title="Filter visible items (Ctrl+F)">
+              <i data-lucide="search"></i>
+              <input id="tree-filter-input" type="text" spellcheck="false" placeholder="Filter folders…" aria-label="Filter folders or files">
+              <button id="tree-filter-clear" class="inline-clear hidden" type="button" title="Clear search filter" aria-label="Clear search filter"><i data-lucide="x"></i></button>
+            </div>
             <span id="root-summary" class="panel-summary"></span>
           </div>
+
           <div id="directory-container" class="data-view">
             <div class="data-header directory-grid">
-              <button data-sort="name">Name <span class="sortmark"></span></button>
-              <button data-sort="proportion">Size Proportion</button>
-              <button data-sort="percentage">Percentage <span class="sortmark">▼</span></button>
-              <button data-sort="physical">Physical Size</button>
-              <button data-sort="logical">Logical Size</button>
-              <button data-sort="files">Files</button>
+              <button data-sort="name"><span>Name</span><span class="sortmark"></span></button>
+              <button data-sort="proportion"><span>Size Proportion</span><span class="sortmark"></span></button>
+              <button data-sort="percentage" class="num-col active-sort"><span>Percentage</span><span class="sortmark">▼</span></button>
+              <button data-sort="physical" class="num-col"><span>Physical Size</span><span class="sortmark"></span></button>
+              <button data-sort="logical" class="num-col"><span>Logical Size</span><span class="sortmark"></span></button>
+              <button data-sort="files" class="num-col"><span>Files</span><span class="sortmark"></span></button>
             </div>
             <div id="directory-scroll" class="virtual-scroll" tabindex="0" aria-label="Directory rows">
               <div id="directory-spacer"><div id="directory-rows"></div></div>
             </div>
           </div>
+
           <div id="largest-container" class="data-view hidden">
-            <div class="data-header largest-grid"><span>Name</span><span>Folder</span><span>Physical Size</span><span>Logical Size</span><span>Extension</span></div>
+            <div class="data-header largest-grid">
+              <button data-largest-sort="name"><span>Name</span><span class="sortmark"></span></button>
+              <button data-largest-sort="folder"><span>Folder</span><span class="sortmark"></span></button>
+              <button data-largest-sort="physical" class="num-col"><span>Physical Size</span><span class="sortmark"></span></button>
+              <button data-largest-sort="logical" class="num-col active-sort"><span>Logical Size</span><span class="sortmark">▼</span></button>
+              <button data-largest-sort="extension"><span>Type</span><span class="sortmark"></span></button>
+            </div>
             <div id="largest-scroll" class="virtual-scroll"><div id="largest-rows"></div></div>
           </div>
         </section>
 
+        <div id="v-splitter" class="splitter splitter-v" role="separator" aria-orientation="vertical" aria-label="Resize directory and extension panels" title="Drag to resize · Double-click to reset"></div>
+
         <section class="panel extension-panel" aria-label="Extension analysis">
-          <div class="panel-tabs"><span class="panel-tab active"><i data-lucide="blocks"></i> Extensions</span><span id="extension-count" class="panel-summary"></span></div>
-          <div class="data-header extension-grid"><span>Extension</span><span>Color</span><span>Description</span><span>Bytes</span><span>%</span></div>
+          <div class="panel-tabs">
+            <span class="panel-tab active static-tab"><i data-lucide="blocks"></i> Extensions</span>
+            <div class="inline-search compact-search" title="Filter file types">
+              <i data-lucide="search"></i>
+              <input id="extension-filter-input" type="text" spellcheck="false" placeholder="Type…" aria-label="Filter extensions">
+              <button id="extension-filter-clear" class="inline-clear hidden" type="button" title="Clear extension search" aria-label="Clear extension search"><i data-lucide="x"></i></button>
+            </div>
+            <span id="extension-count" class="panel-summary"></span>
+          </div>
+          <div id="extension-bar" class="composition-bar" role="group" aria-label="File type space breakdown"></div>
+          <div class="data-header extension-grid">
+            <button data-ext-sort="extension"><span>Type</span><span class="sortmark"></span></button>
+            <span class="swatch-col" aria-label="Color"></span>
+            <span>Description</span>
+            <button data-ext-sort="bytes" class="num-col active-sort"><span>Bytes</span><span class="sortmark">▼</span></button>
+            <button data-ext-sort="percent" class="num-col"><span>%</span><span class="sortmark"></span></button>
+          </div>
           <div id="extension-scroll" class="virtual-scroll"><div id="extension-rows"></div></div>
           <div id="extension-detail" class="selection-detail"><span class="muted">Select an extension to show only matching files.</span></div>
         </section>
       </section>
 
+      <div id="h-splitter" class="splitter splitter-h" role="separator" aria-orientation="horizontal" aria-label="Resize upper panels and treemap" title="Drag to resize · Double-click to reset"></div>
+
       <section class="panel treemap-panel" aria-label="Treemap analysis">
         <div class="treemap-toolbar">
           <nav id="breadcrumb" class="breadcrumb" aria-label="Current directory"></nav>
+          <span id="treemap-scope-badge" class="scope-badge hidden"></span>
           <span id="hover-detail" class="hover-detail"></span>
-          <button id="clear-selection" class="small-button" title="Clear extension filter" disabled><i data-lucide="x"></i> Clear filter</button>
+          <button id="clear-selection" class="small-button" title="Clear extension filter" disabled><i data-lucide="x"></i> <span>Clear filter</span></button>
         </div>
         <div id="treemap" class="treemap-canvas">
           <div id="empty-state" class="empty-state">
-            <i data-lucide="scan-search"></i>
+            <div class="empty-icon-ring"><i data-lucide="scan-search"></i></div>
             <strong>See where your disk space goes</strong>
-            <span>Opening a folder links its directory sizes, file types, and treemap.</span>
-            <button id="empty-open-button" class="primary-button"><i data-lucide="folder-open"></i> Choose a folder</button>
+            <span>Opening a folder links its directory sizes, file types, and interactive treemap.</span>
+            <div class="empty-actions">
+              <button id="empty-open-button" class="primary-button"><i data-lucide="folder-open"></i> Choose a folder</button>
+            </div>
           </div>
+          <div id="treemap-tooltip" class="treemap-tooltip hidden" role="tooltip" aria-hidden="true"></div>
         </div>
-        <div id="scan-overlay" class="scan-overlay hidden"><div class="progress-track"><div id="scan-progress-bar"></div></div><span id="scan-overlay-text">Scanning…</span></div>
+        <div id="scan-overlay" class="scan-overlay hidden">
+          <div class="progress-track"><div id="scan-progress-bar"></div></div>
+          <span id="scan-overlay-text">Scanning…</span>
+        </div>
       </section>
     </main>
 
     <footer class="status-bar">
-      <span id="status-icon"><i data-lucide="check-circle-2"></i></span>
+      <span id="status-icon" class="status-icon"><i data-lucide="check-circle-2"></i></span>
       <span id="status-text">Ready</span>
+      <span class="status-dot" aria-hidden="true">·</span>
       <span id="scan-stats"></span>
-      <span id="selection-path" class="status-path"></span>
+      <button id="selection-path" class="status-path" type="button" title="Click to copy selected path"></button>
+      <button id="shortcuts-button" class="status-action" type="button" title="Keyboard shortcuts (?)"><i data-lucide="keyboard"></i></button>
       <span id="memory-usage">Memory —</span>
     </footer>
   </div>
+
+  <div id="context-menu" class="menu-popover context-menu hidden" role="menu"></div>
+
+  <div id="shortcuts-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div class="modal-title-wrap">
+          <i data-lucide="keyboard"></i>
+          <h2 id="shortcuts-title">Keyboard &amp; Treemap Controls</h2>
+        </div>
+        <button id="shortcuts-close" class="icon-close-btn" type="button" aria-label="Close shortcuts"><i data-lucide="x"></i></button>
+      </div>
+      <div class="shortcuts-grid">
+        <div class="shortcut-section">
+          <h3>Scanning &amp; Navigation</h3>
+          <div class="shortcut-row"><span>Open folder</span><span class="keys"><kbd>Ctrl</kbd><kbd>O</kbd></span></div>
+          <div class="shortcut-row"><span>Rescan current folder</span><span class="keys"><kbd>F5</kbd></span></div>
+          <div class="shortcut-row"><span>Stop active scan</span><span class="keys"><kbd>Ctrl</kbd><kbd>.</kbd></span></div>
+          <div class="shortcut-row"><span>Go to parent folder</span><span class="keys"><kbd>Alt</kbd><kbd>↑</kbd></span></div>
+          <div class="shortcut-row"><span>Quick filter folders / files</span><span class="keys"><kbd>Ctrl</kbd><kbd>F</kbd></span></div>
+          <div class="shortcut-row"><span>Copy selected path</span><span class="keys"><kbd>Ctrl</kbd><kbd>C</kbd></span></div>
+        </div>
+        <div class="shortcut-section">
+          <h3>Treemap &amp; Directory Tree</h3>
+          <div class="shortcut-row"><span>Zoom into folder tile</span><span class="keys"><kbd>Click</kbd> / <kbd>Enter</kbd></span></div>
+          <div class="shortcut-row"><span>Zoom into custom area</span><span class="keys"><kbd>Drag</kbd></span></div>
+          <div class="shortcut-row"><span>Zoom out one level</span><span class="keys"><kbd>Esc</kbd> / <kbd>Scroll ↓</kbd></span></div>
+          <div class="shortcut-row"><span>Retrace zoom history</span><span class="keys"><kbd>Scroll ↑</kbd></span></div>
+          <div class="shortcut-row"><span>Open item in OS</span><span class="keys"><kbd>Ctrl+Click</kbd> / <kbd>Shift+Enter</kbd></span></div>
+          <div class="shortcut-row"><span>Navigate rows / expand</span><span class="keys"><kbd>↑</kbd><kbd>↓</kbd><kbd>←</kbd><kbd>→</kbd></span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden" role="status"></div>
   <script src="../node_modules/@kevinwang15/treebox/build/treebox.js"></script>
   <script src="../node_modules/lucide/dist/umd/lucide.js"></script>

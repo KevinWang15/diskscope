@@ -16,7 +16,7 @@ The scanner does not follow symbolic links. Dot entries are not returned by Node
 
 ## Treemap painting
 
-Resting Treebox blocks use 82%-opaque gradient fills, allowing a subtle view of the underlying hierarchy. Extension filtering rebuilds the hierarchy with only matching files and their ancestor directories, so the visible treemap itself changes rather than relying on obscured leaf highlights. Treebox's existing hover opacity and filter provide the pointer focus cue. Labels retain their original opacity because the transparency is applied only to the fill colors.
+Resting Treebox blocks use 82%-opaque gradient fills, allowing a subtle view of the underlying hierarchy. Directory tiles display proportional file-type breakdown `parts` colored to match the Extensions legend (configurable in Treemap Display settings) and enable Treebox 0.6.0's `previewSingleChild: false` by default so single-child folder chains peek straight through to their first subdividing layer without stacking duplicate labels. Extension filtering rebuilds the hierarchy with only matching files and their ancestor directories, so the visible treemap itself changes rather than relying on obscured leaf highlights. Treebox's existing hover opacity and filter provide the pointer focus cue alongside a floating hover tooltip. Labels retain their original opacity because the transparency is applied only to the fill colors.
 
 ## Performance and implementation choices
 
@@ -62,4 +62,4 @@ The original uses `FindFirstFileExW` on Windows, skips `.` and `..`, queries dri
 
 The interface uses neutral original styling and Lucide icons, not WinDirStat's icon resources. Sorting and resizing are supported for the principal columns, but arbitrary saved column layouts, localized resources, cleanup recipes, reports by email, and every original options dialog are outside the current implemented interface.
 
-Treebox 0.4.0 is installed from `@kevinwang15/treebox` under the MIT license and ships locally with the application. Its public constructor accepts weighted hierarchical data, item parts, a DOM element, style options, and an event handler; zoom, undo, resize, repaint, and destruction methods support the linked treemap display.
+Treebox 0.6.0 is installed from `@kevinwang15/treebox` under the MIT license and ships locally with the application. Its public constructor accepts weighted hierarchical data, item `parts`, a DOM element, style options (including `previewSingleChild`, `cornerRadius`, `gap`, and live updates via `setStyle`), and an event handler; zoom, undo, resize, repaint, pixel-ratio, and destruction methods support the linked treemap display.

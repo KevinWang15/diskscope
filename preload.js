@@ -17,6 +17,7 @@ contextBridge.exposeInMainWorld('diskScope', {
   getLargest: (jobId, extension) => ipcRenderer.invoke('scan:largest', jobId, extension),
   reveal: (target) => ipcRenderer.invoke('file:reveal', target),
   open: (target) => ipcRenderer.invoke('file:open', target),
+  copyText: (text) => ipcRenderer.invoke('clipboard:write', text),
   showAbout: () => ipcRenderer.invoke('app:about'),
   notifyScreenshotReady: () => ipcRenderer.send('screenshot:ready'),
   onScanBatch: (callback) => subscribe('scan:batch', callback),

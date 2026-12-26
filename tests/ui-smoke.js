@@ -9,7 +9,12 @@ const packagedExecutable = process.env.DISKSCOPE_TEST_EXE;
 const electron = packagedExecutable || path.join(appDirectory, 'node_modules', 'electron', 'dist', process.platform === 'win32' ? 'electron.exe' : 'electron');
 const port = 9337;
 const profile = path.join(__dirname, '.ui-profile');
+const replacementDirectory = process.env.DISKSCOPE_TEST_REPLACEMENT_DIR
+  || (fs.existsSync('/Users/ke') ? '/Users/ke' : path.resolve(appDirectory, '..'));
 const args = packagedExecutable ? [] : ['.'];
+if (process.platform === 'linux' && typeof process.getuid === 'function' && process.getuid() === 0) {
+  args.push('--no-sandbox', '--disable-gpu-sandbox');
+}
 args.push(`--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, '--no-first-run');
 const child = spawn(electron, args, { cwd: appDirectory, stdio: ['ignore', 'pipe', 'pipe'] });
 let output = '';
@@ -191,9 +196,34 @@ async function run() {
     assert(!document.querySelector('#treemap-options').classList.contains('hidden'), 'Treemap options did not open');
     document.querySelector('#show-labels').click();
     document.querySelector('#show-labels').click();
+    document.querySelector('#rounded-tiles').click();
+    document.querySelector('#rounded-tiles').click();
+    document.querySelector('#skip-single-child').click();
+    document.querySelector('#skip-single-child').click();
     document.querySelector('#treemap-settings-button').click();
 
-    document.querySelector('#path-input').value = '/Users/ke';
+    document.querySelector('#metric-logical').click();
+    assert(document.querySelector('#use-logical').checked, 'Logical metric toggle did not sync');
+    document.querySelector('#metric-allocated').click();
+    assert(!document.querySelector('#use-logical').checked, 'Allocated metric toggle did not sync');
+
+    const filterInput = document.querySelector('#tree-filter-input');
+    filterInput.value = 'electron';
+    filterInput.dispatchEvent(new Event('input', { bubbles: true }));
+    assert([...document.querySelectorAll('.directory-row .name-label')].some(el => el.textContent === 'electron'), 'Quick filter did not reveal matching folder');
+    document.querySelector('#tree-filter-clear').click();
+    assert(filterInput.value === '', 'Quick filter clear button did not clear query');
+
+    document.querySelector('#roots-button').click();
+    assert(!document.querySelector('#roots-popover').classList.contains('hidden'), 'Quick locations popover did not open');
+    document.querySelector('#roots-button').click();
+
+    document.querySelector('#shortcuts-button').click();
+    assert(!document.querySelector('#shortcuts-modal').classList.contains('hidden'), 'Shortcuts modal did not open');
+    document.querySelector('#shortcuts-close').click();
+    assert(document.querySelector('#shortcuts-modal').classList.contains('hidden'), 'Shortcuts modal did not close');
+
+    document.querySelector('#path-input').value = ${JSON.stringify(replacementDirectory)};
     document.querySelector('#scan-button').click();
     for (let attempt = 0; attempt < 300 && document.querySelector('#stop-button').disabled; attempt += 1) await delay(50);
     assert(!document.querySelector('#stop-button').disabled, 'The replacement scan did not start');
