@@ -12,15 +12,17 @@ let sessionManager = null;
 let screenshotPath = null;
 let screenshotCaptured = false;
 
-function readScreenshotArgument(argv) {
-  const index = argv.indexOf('--screenshot');
-  if (index >= 0) return argv[index + 1];
-  const inline = argv.find((argument) => argument.startsWith('--screenshot='));
-  return inline ? inline.slice('--screenshot='.length) : null;
+function readCliOption(argv, flag) {
+  const index = argv.indexOf(flag);
+  if (index >= 0) return argv[index + 1] || null;
+  const prefix = `${flag}=`;
+  const inline = argv.find((argument) => argument.startsWith(prefix));
+  return inline ? inline.slice(prefix.length) : null;
 }
 
-const screenshotArgument = readScreenshotArgument(process.argv);
+const screenshotArgument = readCliOption(process.argv, '--screenshot');
 if (screenshotArgument) screenshotPath = path.resolve(screenshotArgument);
+const initialDirArgument = readCliOption(process.argv, '--dir');
 
 function send(window, channel, payload) {
   if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) {
@@ -99,8 +101,11 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  const defaultDirectory = initialDirArgument
+    ? path.resolve(initialDirArgument)
+    : (app.isPackaged ? os.homedir() : app.getAppPath());
   sessionManager = new SessionManager({
-    defaultDirectory: app.isPackaged ? os.homedir() : app.getAppPath(),
+    defaultDirectory,
     version: app.getVersion(),
     screenshotMode: Boolean(screenshotPath),
     getMemoryUsage: () => app.getAppMetrics().reduce((sum, metric) => sum + (metric.memory.workingSetSize || 0), 0) * 1024

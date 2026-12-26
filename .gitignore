@@ -6,6 +6,7 @@ dist/
 shots/
 checks/
 coverage/
+demo/out/
 
 # One-shot UI test state
 tests/.ui-profile/

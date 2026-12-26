@@ -2,6 +2,14 @@
 
 DiskScope is a fast, cross-platform Electron desktop disk space analyzer for Windows, macOS, and Linux. It links a sortable directory tree, a largest-files view, extension aggregates with a composition bar, and an interactive `@kevinwang15/treebox` treemap — in both **standalone local mode** and **TLS 1.3 mTLS client-server mode**.
 
+| | |
+|---|---|
+| **Interactive treemap & linked tree**: hover for extension chips, click tiles to zoom in sync with breadcrumbs & tree<br>![Interactive treemap](docs/demo/treemap-explore.gif) | **Extension breakdown & cross-filtering**: filter treemap, tree, and Largest Files by any extension in one click<br>![Extension filtering](docs/demo/extension-filter.gif) |
+| **Explorer-style tree, columns & live search**: folders before files, right-click header column chooser & `Ctrl+F` filter<br>![Tree, columns and search](docs/demo/tree-columns-search.gif) | **Multi-select & Deletion Staging Queue**: stage caches & archives across folders, review reclaimable size, delete in one batch<br>![Deletion staging queue](docs/demo/staging-cleanup.gif) |
+| **Remote scanning over TLS 1.3 mTLS**: ephemeral client key stays local, paste agent bundle for mutual cert pinning<br>![Remote mTLS scanning](docs/demo/remote-mtls.gif) | **Parallel scanner & subtree refresh**: adaptive multi-worker traversal and economical per-folder `Refresh folder`<br>![Parallel scan and subtree refresh](docs/demo/fast-scan-stability.gif) |
+
+These are recorded from the real app by `demo/record.sh` (see [Demo recordings](#demo-recordings)).
+
 ## Commands
 
 - `npm install` — install Electron, Treebox, Lucide, and build tools
@@ -42,6 +50,11 @@ Standalone local mode and remote client-server mode share one unified core:
 - `src/desktop/session-manager.js` & `main.js` — switches seamlessly between local `ScanService` and `RemoteScanClient` behind one Electron IPC interface while keeping the renderer strictly sandboxed (`connect-src 'none'`)
 - `src/agent/` — headless CLI/TUI (`cli.js`) and Node SEA executable builder (`build-sea.js`)
 - `renderer/` — zero-build desktop UI (`index.html`, `styles.css`, `format.js`, `treemap.js`, `views.js`, `remote.js`, `app.js`)
+- `demo/` — reproducible virtual-display demo GIF recorder (`record.sh`, `record.js`, `scenes.js`, `fixtures.js`, `compose.py`) writing to `docs/demo/`
+
+### Demo recordings
+
+`./demo/record.sh [scene ...]` re-records the GIFs in `docs/demo/` (all 6 scenes by default, about 3 minutes). It runs the real Electron app (plus a live local `RemoteAgentServer` for the mTLS scene) on a private `Xvfb` display against isolated generated fixtures under `demo/out/` — never touching your real files or DiskScope settings. Requires `Xvfb` (`xvfb-run`), `ffmpeg`, and Python 3 with `Pillow`.
 
 ## Credits
 
