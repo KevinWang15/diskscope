@@ -5,9 +5,18 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      notarize_macos:
+        description: Sign and notarize the Mac apps and DMGs
+        type: boolean
+        default: false
+      publish_release:
+        description: Create or update the GitHub Release for the version in package.json
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -23,13 +32,19 @@ jobs:
             platform: linux
             arch: arm64
             agent_asset: diskscope-agent-linux-arm64
+          # macOS builds only the .app here; the notarize job signs it and
+          # makes the DMG and ZIP downloads.
           - os: macos-latest
             platform: mac
             arch: arm64
+            targets: dir
+            mac_app: dist/current/mac-arm64/DiskScope.app
             agent_asset: diskscope-agent-darwin-arm64
           - os: macos-15-intel
             platform: mac
             arch: x64
+            targets: dir
+            mac_app: dist/current/mac/DiskScope.app
             agent_asset: diskscope-agent-darwin-x64
           - os: windows-latest
             platform: win
@@ -63,7 +78,23 @@ jobs:
       - name: Build DiskScope desktop client
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: npx electron-builder --${{ matrix.platform }} --${{ matrix.arch }} --publish never
+        run: npx electron-builder --${{ matrix.platform }} ${{ matrix.targets }} --${{ matrix.arch }} --publish never
+
+      - name: Archive the unsigned macOS app with permissions and symlinks
+        if: matrix.platform == 'mac'
+        run: |
+          test -d "${{ matrix.mac_app }}"
+          mkdir -p dist/unsigned
+          ditto -c -k --sequesterRsrc --keepParent "${{ matrix.mac_app }}" "dist/unsigned/DiskScope-mac-${{ matrix.arch }}.zip"
+
+      - name: Upload the unsigned macOS app
+        if: matrix.platform == 'mac'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-mac-${{ matrix.arch }}
+          path: dist/unsigned/DiskScope-mac-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          compression-level: 0
 
       - name: Stage release assets
         shell: bash
@@ -71,7 +102,7 @@ jobs:
           mkdir -p dist/release
           cp "dist/agent/${{ matrix.agent_asset }}" dist/release/
           shopt -s nullglob
-          for file in dist/current/*.AppImage dist/current/*.deb dist/current/*.dmg dist/current/*.zip dist/current/*.exe; do
+          for file in dist/current/*.AppImage dist/current/*.deb dist/current/*.exe; do
             cp "$file" dist/release/
           done
           ls -lh dist/release/
@@ -82,21 +113,94 @@ jobs:
           name: release-${{ matrix.platform }}-${{ matrix.arch }}
           path: dist/release/*
 
-  publish-release:
-    if: startsWith(github.ref, 'refs/tags/v')
+  notarize:
+    name: Sign and notarize macOS / ${{ matrix.arch }}
+    if: >-
+      (github.event_name == 'workflow_dispatch' && (inputs.notarize_macos || inputs.publish_release) && github.ref == 'refs/heads/main')
+      || startsWith(github.ref, 'refs/tags/v')
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
+    timeout-minutes: 45
+    # Holds the signing and notary secrets; only main and v* tags may use it.
+    environment: macos-signing
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            lipo_arch: arm64
+          - arch: x64
+            lipo_arch: x86_64
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@v4
         with:
+          name: unsigned-mac-${{ matrix.arch }}
+          path: unsigned
+
+      - name: Sign, notarize and check the ZIP and the DMG
+        env:
+          MAC_CERTIFICATE_P12: ${{ secrets.MAC_CERTIFICATE_P12 }}
+          MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+          MAC_NOTARY_APPLE_ID: ${{ secrets.MAC_NOTARY_APPLE_ID }}
+          MAC_NOTARY_APP_PASSWORD: ${{ secrets.MAC_NOTARY_APP_PASSWORD }}
+          MAC_TEAM_ID: ${{ secrets.MAC_TEAM_ID }}
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          bash packaging/macos/notarize.sh \
+            "unsigned/DiskScope-mac-${{ matrix.arch }}.zip" \
+            DiskScope \
+            app.diskscope.desktop \
+            "signed/DiskScope-$VERSION-mac-${{ matrix.arch }}.zip" \
+            "signed/DiskScope-$VERSION-mac-${{ matrix.arch }}.dmg" \
+            "${{ matrix.lipo_arch }}"
+
+      - name: Upload the notarized macOS downloads
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-mac-${{ matrix.arch }}-notarized
+          path: signed/*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish-release:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.publish_release && github.ref == 'refs/heads/main')
+      || startsWith(github.ref, 'refs/tags/v')
+    needs: [build, notarize]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
           path: release-assets
           merge-multiple: true
 
       - name: List final release assets
         run: ls -lh release-assets/
 
+      - name: Check the tag against package.json
+        id: tag
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ "$GITHUB_REF_NAME" = "v$VERSION" ] || { echo "tag $GITHUB_REF_NAME doesn't match package.json's v$VERSION" >&2; exit 1; }
+          fi
+          echo "name=v$VERSION" >> "$GITHUB_OUTPUT"
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          target_commitish: ${{ github.sha }}
           generate_release_notes: true
           files: release-assets/*
