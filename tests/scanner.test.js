@@ -444,3 +444,56 @@ test('createParallelScanSession handles missing root identically to createScanSe
     pool.dispose();
   }
 });
+
+test('ScanService.scanSubtree retries a TCC/EPERM-restricted folder and clears its error once accessible', async (t) => {
+  const fixture = await fs.promises.mkdtemp(path.join(__dirname, '.tcc-fixture-'));
+  t.after(() => fs.promises.rm(fixture, { recursive: true, force: true }));
+  const photosPkg = path.join(fixture, 'Pictures', 'Photos Library.photoslibrary');
+  await fs.promises.mkdir(path.join(photosPkg, 'originals'), { recursive: true });
+  await fs.promises.writeFile(path.join(photosPkg, 'originals', 'IMG_0001.heic'), Buffer.alloc(2048, 3));
+
+  let blocked = true;
+  const baseFs = new NodeFileSystem();
+  const gatedFs = {
+    readdir(dir) {
+      if (blocked && path.resolve(dir) === path.resolve(photosPkg)) {
+        const err = new Error(`EPERM: operation not permitted, scandir '${dir}'`);
+        err.code = 'EPERM';
+        return Promise.reject(err);
+      }
+      return baseFs.readdir(dir);
+    },
+    stat: (target) => baseFs.stat(target),
+    lstat: (target) => baseFs.lstat(target),
+    realpath: (target) => baseFs.realpath(target),
+    remove: (target) => baseFs.remove(target),
+    home: () => baseFs.home(),
+    roots: () => baseFs.roots(),
+    listSubdirectories: (dir) => baseFs.listSubdirectories(dir),
+    listFiles: (dir) => baseFs.listFiles(dir)
+  };
+
+  const service = new ScanService({ filesystem: gatedFs, runner: new DirectScanRunner(gatedFs) });
+  t.after(() => service.dispose());
+
+  // Initial scan records EPERM on Photos Library.photoslibrary and rolls up 1 unreadable entry
+  const initial = await runServiceScan(service, fixture);
+  const blockedNode = initial.byPath.get(photosPkg);
+  assert.ok(blockedNode?.error?.includes('EPERM'), `Expected EPERM on blocked folder, got: ${blockedNode?.error}`);
+  assert.equal(blockedNode.fileCount, 0);
+  assert.equal(initial.byPath.get(fixture).error, '1 unreadable entry');
+
+  // Retrying while still blocked returns the EPERM cleanly without crashing
+  const stillBlocked = await service.scanSubtree(photosPkg);
+  assert.equal(stillBlocked.missing, false);
+  assert.ok(stillBlocked.nodes[0].error.includes('EPERM'));
+
+  // Grant access and retry via scanSubtree -> error clears and contents populate!
+  blocked = false;
+  const unlocked = await service.scanSubtree(photosPkg);
+  assert.equal(unlocked.missing, false);
+  assert.equal(unlocked.nodes[0].error, null);
+  assert.equal(unlocked.nodes[0].fileCount, 1);
+  assert.equal(unlocked.nodes[0].logical, 2048);
+  assert.equal(unlocked.largest[0].name, 'IMG_0001.heic');
+});

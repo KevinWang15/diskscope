@@ -24,6 +24,36 @@ const screenshotArgument = readCliOption(process.argv, '--screenshot');
 if (screenshotArgument) screenshotPath = path.resolve(screenshotArgument);
 const initialDirArgument = readCliOption(process.argv, '--dir');
 
+function preferencesPath() {
+  return path.join(app.getPath('userData'), 'preferences.json');
+}
+
+function readPreferences() {
+  try {
+    const raw = fs.readFileSync(preferencesPath(), 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writePreferences(patch) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return readPreferences();
+  const current = readPreferences();
+  const merged = { ...current, ...patch };
+  const target = preferencesPath();
+  const temp = `${target}.${process.pid}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(temp, JSON.stringify(merged, null, 2), 'utf8');
+    fs.renameSync(temp, target);
+  } catch {
+    try { fs.rmSync(temp, { force: true }); } catch {}
+  }
+  return merged;
+}
+
 function send(window, channel, payload) {
   if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) {
     window.webContents.send(channel, payload);
@@ -61,11 +91,47 @@ async function captureScreenshot() {
   }
 }
 
+function clampWindowBounds(saved) {
+  const width = Number.isFinite(saved?.width) ? Math.max(920, Math.min(3840, Math.round(saved.width))) : 1440;
+  const height = Number.isFinite(saved?.height) ? Math.max(600, Math.min(2400, Math.round(saved.height))) : 940;
+  return { width, height, isMaximized: Boolean(saved?.isMaximized) };
+}
+
 function createWindow() {
   const screenshotMode = Boolean(screenshotPath);
+  const initialBounds = screenshotMode ? { width: 1440, height: 940, isMaximized: false } : clampWindowBounds(readPreferences().windowBounds);
+  let lastNormalBounds = { width: initialBounds.width, height: initialBounds.height };
+  let boundsSaveTimer = null;
+
+  const persistWindowBounds = () => {
+    if (screenshotMode || !mainWindow || mainWindow.isDestroyed()) return;
+    const isMaximized = mainWindow.isMaximized();
+    if (!isMaximized && !mainWindow.isMinimized()) {
+      const current = mainWindow.getBounds();
+      if (current.width >= 920 && current.height >= 600) {
+        lastNormalBounds = { width: current.width, height: current.height };
+      }
+    }
+    writePreferences({
+      windowBounds: {
+        width: lastNormalBounds.width,
+        height: lastNormalBounds.height,
+        isMaximized
+      }
+    });
+  };
+  const scheduleBoundsSave = (delay = 400) => {
+    if (screenshotMode) return;
+    clearTimeout(boundsSaveTimer);
+    boundsSaveTimer = setTimeout(() => {
+      boundsSaveTimer = null;
+      persistWindowBounds();
+    }, delay);
+  };
+
   mainWindow = new BrowserWindow({
-    width: 1440,
-    height: 940,
+    width: initialBounds.width,
+    height: initialBounds.height,
     minWidth: 920,
     minHeight: 600,
     show: false,
@@ -87,14 +153,28 @@ function createWindow() {
   mainWindow.removeMenu();
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   mainWindow.once('ready-to-show', () => {
-    if (!screenshotMode) mainWindow.show();
-    else mainWindow.showInactive();
+    if (!screenshotMode) {
+      if (initialBounds.isMaximized) mainWindow.maximize();
+      mainWindow.show();
+    } else {
+      mainWindow.showInactive();
+    }
+  });
+  mainWindow.on('resize', () => scheduleBoundsSave(400));
+  mainWindow.on('maximize', () => scheduleBoundsSave(150));
+  mainWindow.on('unmaximize', () => scheduleBoundsSave(150));
+  mainWindow.on('close', () => {
+    clearTimeout(boundsSaveTimer);
+    boundsSaveTimer = null;
+    persistWindowBounds();
   });
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', (event, url) => {
     if (url !== mainWindow.webContents.getURL()) event.preventDefault();
   });
   mainWindow.on('closed', () => {
+    clearTimeout(boundsSaveTimer);
+    boundsSaveTimer = null;
     sessionManager?.stopAllScans(true);
     mainWindow = null;
   });
@@ -116,6 +196,41 @@ app.whenReady().then(() => {
   sessionManager.on('connection:state', (payload) => send(mainWindow, 'connection:state', payload));
 
   ipcMain.handle('dialog:choose-directory', (_event, current) => chooseDirectory(current));
+  ipcMain.handle('dialog:request-folder-access', async (_event, targetPath) => {
+    if (!mainWindow || sessionManager?.isRemote()) return { canceled: true, selectedPath: null };
+    let defaultPath;
+    try { defaultPath = validTarget(targetPath); } catch { defaultPath = undefined; }
+    const properties = ['openDirectory'];
+    if (process.platform === 'darwin') properties.push('treatPackageAsDirectory');
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: 'Grant Folder Access',
+      buttonLabel: 'Grant Access & Retry',
+      defaultPath,
+      properties
+    });
+    return {
+      canceled: Boolean(result.canceled),
+      selectedPath: result.canceled ? null : (result.filePaths[0] || null)
+    };
+  });
+  ipcMain.handle('system:open-privacy-settings', async (_event, pane = 'full-disk') => {
+    if (process.platform !== 'darwin') {
+      return { ok: false, reason: 'Privacy & Security deep links are only available on macOS.' };
+    }
+    const urls = {
+      'full-disk': 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles',
+      photos: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Photos',
+      files: 'x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders',
+      privacy: 'x-apple.systempreferences:com.apple.preference.security?Privacy'
+    };
+    const url = urls[pane] || urls['full-disk'];
+    try {
+      await shell.openExternal(url);
+      return { ok: true, url };
+    } catch (error) {
+      return { ok: false, reason: error.message || String(error) };
+    }
+  });
   ipcMain.handle('fs:list-directory', (_event, directory) => sessionManager.listDirectory(directory));
   ipcMain.handle('fs:list-files', (_event, directory) => sessionManager.listDirectoryFiles(directory));
   ipcMain.handle('file:delete', (_event, paths) => sessionManager.deletePaths(paths));
@@ -125,6 +240,8 @@ app.whenReady().then(() => {
   ipcMain.handle('scan:subtree', (_event, target, options) => sessionManager.scanSubtree(target, options));
   ipcMain.handle('app:initial-state', () => sessionManager.getInitialState());
   ipcMain.handle('app:metrics', () => sessionManager.getMetrics());
+  ipcMain.handle('prefs:load', () => readPreferences());
+  ipcMain.handle('prefs:save', (_event, patch) => writePreferences(patch));
 
   ipcMain.handle('remote:prepare', (_event, regenerate) => sessionManager.prepareRemoteConnect(Boolean(regenerate)));
   ipcMain.handle('remote:inspect-bundle', (_event, bundle) => sessionManager.inspectBundle(bundle));

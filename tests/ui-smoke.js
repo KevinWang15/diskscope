@@ -313,6 +313,13 @@ async function run() {
     const remainingNames = [...document.querySelectorAll('.directory-row .name-label')].map((el) => el.textContent);
     assert(!remainingNames.includes('folderB') && !remainingNames.includes('root1.txt'), 'Deleted items still appear in All Files: ' + remainingNames.join(', '));
 
+    // Test Ctrl+D keyboard shortcut to stage & unstage for deletion
+    findRowByName('staged-keep.txt', true).click();
+    document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'd', ctrlKey: true, bubbles: true, cancelable: true }));
+    assert(document.querySelector('#staging-button').classList.contains('has-staged') && document.querySelector('#staging-count-badge').textContent === '1', 'Ctrl+D did not stage selected item for deletion');
+    document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'd', ctrlKey: true, bubbles: true, cancelable: true }));
+    assert(!document.querySelector('#staging-button').classList.contains('has-staged'), 'Second Ctrl+D did not unstage selected item');
+
     // Test Deletion Staging Queue: stage 2 files, remove 1 from staging, then delete all staged permanently
     findRowByName('staged-keep.txt', true).click();
     findRowByName('staged-remove.txt', true).dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }));
@@ -340,7 +347,10 @@ async function run() {
     assert(!document.querySelector('#staging-confirm-banner').classList.contains('hidden'), 'Inline staging delete confirmation banner did not appear');
     document.querySelector('#staging-confirm-delete-btn').click();
     for (let attempt = 0; attempt < 200 && !document.querySelector('#staging-modal').classList.contains('hidden'); attempt += 1) await delay(50);
-    assert(document.querySelector('#staging-modal').classList.contains('hidden'), 'Staging modal did not close after batch delete');
+    assert(
+      document.querySelector('#staging-modal').classList.contains('hidden'),
+      'Staging modal did not close after batch delete (status=' + document.querySelector('#staging-status-msg')?.textContent + ', items=' + document.querySelectorAll('.staging-item').length + ')'
+    );
     assert(!document.querySelector('#staging-button').classList.contains('has-staged'), 'Staging button did not reset after deleting all staged items');
     assert(document.querySelector('#scan-stats').textContent.includes('3 files · 2 folders'), 'Economical staged delete did not update stats accurately: ' + document.querySelector('#scan-stats').textContent);
     const afterStagedNames = [...document.querySelectorAll('.directory-row .name-label')].map((el) => el.textContent);
@@ -369,14 +379,111 @@ async function run() {
       );
     }
 
-    queuedRow.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerType: 'mouse' }));
+    // Verify keyboard arrow navigation ALWAYS works (even when a toolbar button or canvas is focused)
+    // and that ArrowRight expands + selects first child while ArrowLeft goes up a level without collapsing.
+    const sendArrow = (key, target) => {
+      const el = target || document.activeElement || document.body;
+      el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+    };
+    const metricBtn = document.querySelector('#metric-allocated');
+    metricBtn.focus();
+    // Move down from root to an expandable folder 'a' while focus is on a toolbar button!
+    let folderA = null;
+    for (let step = 0; step < 15; step += 1) {
+      sendArrow('ArrowDown', step === 0 ? metricBtn : undefined);
+      const sel = document.querySelector('.directory-row.selected');
+      if (sel && !sel.classList.contains('root-row') && !sel.classList.contains('file-row') && !sel.querySelector('[data-toggle]')?.classList.contains('placeholder')) {
+        folderA = sel;
+        break;
+      }
+    }
+    assert(folderA, 'ArrowDown from a focused toolbar button did not select an expandable folder');
+    const keyA = folderA.dataset.key;
+    // Click folderA so treemap zooms into folderA (triggering future buildTree zoom restores!)
+    folderA.click();
+    // Focus canvas explicitly, then press ArrowRight: must STILL navigate tree, expand A, and select first child B!
+    const liveCanvas = document.querySelector('#treemap canvas');
+    if (liveCanvas) liveCanvas.focus();
+    sendArrow('ArrowRight', liveCanvas || undefined);
+    const rowB = document.querySelector('.directory-row.selected');
+    assert(rowB && rowB.dataset.key !== keyA, 'ArrowRight did not move into first child of ' + keyA);
+    const keyB = rowB.dataset.key;
+    const toggleA = document.querySelector('.directory-row[data-key="' + keyA + '"] [data-toggle]');
+    assert(toggleA?.getAttribute('aria-label')?.startsWith('Collapse'), 'ArrowRight did not expand parent folder ' + keyA);
+
+    // Try descending one more level (a -> b -> c) if B also has children
+    let deepKey = keyB;
+    let parentOfDeepKey = keyA;
+    if (!rowB.classList.contains('file-row') && !rowB.querySelector('[data-toggle]')?.classList.contains('placeholder')) {
+      sendArrow('ArrowRight');
+      const rowC = document.querySelector('.directory-row.selected');
+      if (rowC && rowC.dataset.key !== keyB) {
+        deepKey = rowC.dataset.key;
+        parentOfDeepKey = keyB;
+      }
+    }
+
+    // Measure exact viewport Y of selected deep row during heavy live scanning, then wait 1600ms
+    // (past BOTH the 1.2s live re-sort interval AND the 1.4s treemap rebuild interval!).
+    const dirScroll = document.querySelector('#directory-scroll');
+    const selectedBeforeEl = document.querySelector('.directory-row[data-key="' + deepKey + '"]');
+    assert(selectedBeforeEl, 'Selected deep row not rendered before heavy live scan wait');
+    const beforeViewportY = selectedBeforeEl.getBoundingClientRect().top - dirScroll.getBoundingClientRect().top;
+    await delay(1650);
+
+    // 1. Cursor must NOT have been hijacked by treemap rebuild or live scan updates
+    const selectedAfterEl = document.querySelector('.directory-row.selected');
+    assert(
+      selectedAfterEl?.dataset.key === deepKey,
+      'Selected cursor moved during heavy live scan: expected ' + deepKey + ', got ' + selectedAfterEl?.dataset.key
+    );
+    // 2. Expanded ancestor level(s) must NOT have collapsed
+    const toggleAAfter = document.querySelector('.directory-row[data-key="' + keyA + '"] [data-toggle]');
+    if (toggleAAfter) {
+      assert(toggleAAfter.getAttribute('aria-label')?.startsWith('Collapse'), 'Expanded ancestor collapsed during heavy live scan');
+    }
+    // 3. Selected row must stay pinned at the exact same viewport Y (unless physically clamped at scrollTop === 0)
+    const afterViewportY = selectedAfterEl.getBoundingClientRect().top - dirScroll.getBoundingClientRect().top;
+    const pinnedOk = Math.abs(afterViewportY - beforeViewportY) <= 1.5 || (dirScroll.scrollTop === 0 && afterViewportY <= beforeViewportY + 1.5);
+    assert(
+      pinnedOk,
+      'Selected row viewport Y drifted during heavy live scan: beforeY=' + beforeViewportY.toFixed(1) + ' afterY=' + afterViewportY.toFixed(1) + ' scrollTop=' + dirScroll.scrollTop
+    );
+
+    // 4. ArrowLeft must go UP one level (deepKey -> parentOfDeepKey) WITHOUT collapsing expanded levels!
+    sendArrow('ArrowLeft');
+    const afterLeftEl = document.querySelector('.directory-row.selected');
+    assert(
+      afterLeftEl?.dataset.key === parentOfDeepKey,
+      'ArrowLeft did not move up one level: expected ' + parentOfDeepKey + ', got ' + afterLeftEl?.dataset.key
+    );
+    const parentToggleAfterLeft = afterLeftEl.querySelector('[data-toggle]');
+    assert(
+      parentToggleAfterLeft?.getAttribute('aria-label')?.startsWith('Collapse'),
+      'ArrowLeft unexpectedly collapsed the parent folder when moving up a level'
+    );
+
+    // Verify new macOS/TCC access retry preload APIs and modal are wired
+    assert(typeof window.diskScope.openPrivacySettings === 'function', 'openPrivacySettings preload API missing');
+    assert(typeof window.diskScope.requestFolderAccess === 'function', 'requestFolderAccess preload API missing');
+    assert(document.querySelector('#access-modal'), 'Access retry modal missing from DOM');
+
+    // Start a fresh scan on replacementDirectory specifically to test queued extension filter + mid-scan cancellation deterministically
+    document.querySelector('#scan-button').click();
+    for (let attempt = 0; attempt < 300 && document.querySelector('#stop-button').disabled; attempt += 1) await delay(20);
+    assert(!document.querySelector('#stop-button').disabled, 'Second replacement scan for cancellation test did not start');
+    for (let attempt = 0; attempt < 300 && !document.querySelector('.extension-row'); attempt += 1) await delay(20);
+    const queuedRow2 = document.querySelector('.extension-row');
+    const dirHeaderBtn2 = document.querySelector('#directory-header button');
+    assert(queuedRow2, 'No extension appeared during the cancellation test scan');
+    queuedRow2.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerType: 'mouse' }));
     assert(document.querySelector('.extension-row.pending'), 'Pointer-down did not queue the filter before a rerender');
     assert(document.querySelector('#extension-detail').textContent.includes('when the scan finishes'), 'The queued filter explanation is missing');
     assert(document.querySelector('#all-files-label').textContent === 'All Files', 'A queued filter changed the directory tab before completion');
     assert(document.querySelector('#largest-files-label').textContent === 'Largest Files', 'A queued filter changed the largest-files tab before completion');
-    assert(queuedRow.isConnected, 'Rerendering during scan should reuse the existing row element instead of replacing it');
-    assert(dirHeaderBtn.isConnected, 'Rerendering during scan should not replace table header buttons');
-    queuedRow.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 }));
+    assert(queuedRow2.isConnected, 'Rerendering during scan should reuse the existing row element instead of replacing it');
+    assert(dirHeaderBtn2.isConnected, 'Rerendering during scan should not replace table header buttons');
+    queuedRow2.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 }));
     assert(document.querySelector('.extension-row.selected'), 'A delayed click on the row after pointer-down toggled the queued selection off');
     document.querySelector('#stop-button').click();
     for (let attempt = 0; attempt < 300 && document.querySelector('#status-text')?.textContent !== 'Stopped'; attempt += 1) await delay(50);
@@ -389,7 +496,7 @@ async function run() {
     for (let attempt = 0; attempt < 100 && !/^dsk1_[A-Za-z0-9_-]{43}$/.test(document.querySelector('#client-key-value')?.textContent || ''); attempt += 1) await delay(50);
     const clientPin = document.querySelector('#client-key-value').textContent;
     assert(/^dsk1_[A-Za-z0-9_-]{43}$/.test(clientPin), 'Connect modal did not generate a valid Client Key: ' + clientPin);
-    return { scan: 'complete', directoryRows, extensionRows, largestRows, zoom: 'passed', escape: 'passed', reveal: 'passed', breadcrumb: 'passed', highlight: 'passed', columns: 'passed', filesAfterDirs: 'passed', multiSelectDelete: 'passed', stagingQueue: 'passed', liveStability: 'passed', cancellation: 'passed', clientPin };
+    return { scan: 'complete', directoryRows, extensionRows, largestRows, zoom: 'passed', escape: 'passed', reveal: 'passed', breadcrumb: 'passed', highlight: 'passed', columns: 'passed', filesAfterDirs: 'passed', multiSelectDelete: 'passed', stagingQueue: 'passed', stageShortcut: 'passed', liveStability: 'passed', livePinningAndArrows: 'passed', cancellation: 'passed', clientPin };
   })()`;
   const evaluation = await call('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
   if (evaluation.exceptionDetails) {
@@ -450,12 +557,18 @@ async function run() {
 
       const folderARow = [...document.querySelectorAll('.directory-row')].find((r) => !r.classList.contains('file-row') && r.querySelector('.name-label')?.textContent === 'folderA');
       assert(folderARow, 'folderA row not found in remote tree');
-      // Expand folderA explicitly before refreshing so we also verify expanded state is preserved across Refresh folder
-      const folderAToggle = folderARow.querySelector('[data-toggle]');
-      if (folderAToggle?.getAttribute('aria-label')?.startsWith('Expand')) {
-        folderAToggle.click();
-        await delay(100);
-      }
+      // Select folderA, press ArrowRight on this files-only folder, and verify it expands & async-selects its first direct file!
+      folderARow.click();
+      await delay(50);
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+      for (let attempt = 0; attempt < 100 && !document.querySelector('.directory-row.selected.file-row'); attempt += 1) await delay(40);
+      assert(document.querySelector('.directory-row.selected.file-row'), 'ArrowRight on direct-files-only folder did not expand and select first file');
+      // Press ArrowLeft to return up one level to folderA without collapsing it!
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+      await delay(50);
+      const backAtFolderA = document.querySelector('.directory-row.selected:not(.file-row) .name-label')?.textContent;
+      assert(backAtFolderA === 'folderA', 'ArrowLeft from direct file did not move up to folderA, got ' + backAtFolderA);
+      assert(document.querySelector('.directory-row.file-row'), 'ArrowLeft unexpectedly collapsed folderA');
       const liveFolderA = [...document.querySelectorAll('.directory-row')].find((r) => !r.classList.contains('file-row') && r.querySelector('.name-label')?.textContent === 'folderA');
       liveFolderA.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 200, clientY: 220 }));
       const refreshBtn = [...document.querySelectorAll('#context-menu button')].find((b) => b.textContent.trim() === 'Refresh folder');
@@ -478,7 +591,25 @@ async function run() {
       document.querySelector('[data-conn-action="disconnect"]').click();
       for (let attempt = 0; attempt < 200 && document.querySelector('#connect-button.is-remote'); attempt += 1) await delay(50);
       assert(!document.querySelector('#connect-button.is-remote'), 'Disconnect did not return UI to local mode');
-      return { remoteMtls: 'passed', remoteSubtreeRefresh: 'passed', remoteBrowse: 'passed', remoteDisconnect: 'passed' };
+
+      // Test closing Extensions & Treemap panes via top-right close buttons and toggling a column
+      for (let attempt = 0; attempt < 200 && document.querySelector('#status-text')?.textContent !== 'Ready'; attempt += 1) await delay(50);
+      document.querySelector('#directory-header').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 200, clientY: 140 }));
+      const modColBtn = [...document.querySelectorAll('#context-menu button')].find((b) => b.textContent.trim() === 'Modified');
+      assert(modColBtn, 'Modified column option missing');
+      modColBtn.click();
+      assert([...document.querySelectorAll('#directory-header button')].some((b) => b.textContent.includes('Modified')), 'Modified column did not enable');
+
+      document.querySelector('#close-extensions-btn').click();
+      assert(document.querySelector('.extension-panel').classList.contains('hidden'), 'Close button did not hide Extensions pane');
+      assert(document.querySelector('#v-splitter').classList.contains('hidden'), 'Vertical splitter stayed visible when Extensions hidden');
+
+      document.querySelector('#close-treemap-btn').click();
+      assert(document.querySelector('.treemap-panel').classList.contains('hidden'), 'Close button did not hide Treemap pane');
+      assert(document.querySelector('#h-splitter').classList.contains('hidden'), 'Horizontal splitter stayed visible when Treemap hidden');
+      assert(document.querySelector('#upper-panes').classList.contains('treemap-hidden'), 'Upper panes did not expand to fill workspace when Treemap hidden');
+      await delay(150);
+      return { remoteMtls: 'passed', remoteSubtreeRefresh: 'passed', remoteBrowse: 'passed', remoteDisconnect: 'passed', closePanes: 'passed' };
     })()`;
     const remoteEval = await call('Runtime.evaluate', { expression: remoteVerifyExpr, awaitPromise: true, returnByValue: true });
     if (remoteEval.exceptionDetails) {
@@ -486,15 +617,64 @@ async function run() {
       throw new Error(remoteEval.exceptionDetails.exception?.description || remoteEval.exceptionDetails.text);
     }
     remoteResult = remoteEval.result.value;
+
+    // Verify preferences.json was persisted to disk and survives a full page reload!
+    const prefsFile = path.join(profile, 'preferences.json');
+    if (!fs.existsSync(prefsFile)) throw new Error('preferences.json was not written to userData');
+    const savedPrefs = JSON.parse(fs.readFileSync(prefsFile, 'utf8'));
+    if (savedPrefs.panes?.extensions !== false || savedPrefs.panes?.treemap !== false) {
+      throw new Error('preferences.json did not persist closed panes: ' + JSON.stringify(savedPrefs.panes));
+    }
+    if (!Array.isArray(savedPrefs.columns?.directory) || !savedPrefs.columns.directory.includes('modified')) {
+      throw new Error('preferences.json did not persist directory columns: ' + JSON.stringify(savedPrefs.columns));
+    }
+
+    await call('Page.reload', { ignoreCache: true });
+    await delay(800);
+    const persistExpr = `(async () => {
+      const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const assert = (condition, message) => { if (!condition) throw new Error(message); };
+      for (let attempt = 0; attempt < 200 && document.querySelector('#status-text')?.textContent !== 'Ready'; attempt += 1) await delay(50);
+      assert(document.querySelector('.extension-panel').classList.contains('hidden'), 'Hidden Extensions pane did not persist across reload');
+      assert(document.querySelector('.treemap-panel').classList.contains('hidden'), 'Hidden Treemap pane did not persist across reload');
+      assert(document.querySelector('#upper-panes').classList.contains('treemap-hidden'), 'Full-height tree layout did not persist across reload');
+      assert([...document.querySelectorAll('#directory-header button')].some((b) => b.textContent.includes('Modified')), 'Modified column did not persist across reload');
+
+      // Re-open both panes via View menu!
+      document.querySelector('.menu-button[data-menu="view"]').click();
+      const showExt = [...document.querySelectorAll('#menu-popover button')].find((b) => b.textContent.includes('Show Extensions pane'));
+      assert(showExt, 'Show Extensions pane missing from View menu');
+      showExt.click();
+      assert(!document.querySelector('.extension-panel').classList.contains('hidden'), 'View menu did not reopen Extensions pane');
+
+      document.querySelector('.menu-button[data-menu="view"]').click();
+      const showTreemap = [...document.querySelectorAll('#menu-popover button')].find((b) => b.textContent.includes('Show Treemap pane'));
+      assert(showTreemap, 'Show Treemap pane missing from View menu');
+      showTreemap.click();
+      assert(!document.querySelector('.treemap-panel').classList.contains('hidden'), 'View menu did not reopen Treemap pane');
+      for (let attempt = 0; attempt < 100 && !document.querySelector('#treemap canvas'); attempt += 1) await delay(50);
+      assert(document.querySelector('#treemap canvas'), 'Reopened Treemap pane did not rebuild canvas');
+      return { prefsPersistence: 'passed', reopenPanes: 'passed' };
+    })()`;
+    const persistEval = await call('Runtime.evaluate', { expression: persistExpr, awaitPromise: true, returnByValue: true });
+    if (persistEval.exceptionDetails) {
+      if (consoleMessages.length) console.error('Browser console:\n' + consoleMessages.join('\n'));
+      throw new Error(persistEval.exceptionDetails.exception?.description || persistEval.exceptionDetails.text);
+    }
+    remoteResult = { ...remoteResult, ...persistEval.result.value };
   } finally {
     await agent.close();
   }
 
   socket.send(JSON.stringify({ id: nextId++, method: 'Browser.close', params: {} }));
-  await delay(400);
+  await delay(600);
   socket.close();
+  const finalPrefs = JSON.parse(fs.readFileSync(path.join(profile, 'preferences.json'), 'utf8'));
+  if (!Number.isFinite(finalPrefs.windowBounds?.width) || !Number.isFinite(finalPrefs.windowBounds?.height)) {
+    throw new Error('preferences.json did not persist windowBounds on close: ' + JSON.stringify(finalPrefs.windowBounds));
+  }
   delete localResult.clientPin;
-  return { ...localResult, ...remoteResult };
+  return { ...localResult, ...remoteResult, windowBoundsPersisted: finalPrefs.windowBounds };
   } finally {
     await fs.promises.rm(deleteFixture, { recursive: true, force: true });
   }

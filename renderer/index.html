@@ -101,6 +101,7 @@
               <button id="extension-filter-clear" class="inline-clear hidden" type="button" title="Clear extension search" aria-label="Clear extension search"><i data-lucide="x"></i></button>
             </div>
             <span id="extension-count" class="panel-summary"></span>
+            <button id="close-extensions-btn" class="panel-close-btn" type="button" title="Hide Extensions pane (re-open in View menu)" aria-label="Hide Extensions pane"><i data-lucide="x"></i></button>
           </div>
           <div id="extension-bar" class="composition-bar" role="group" aria-label="File type space breakdown"></div>
           <div id="extension-header" class="data-header extension-grid" data-table-header="extension" title="Right-click header to choose columns"></div>
@@ -117,6 +118,7 @@
           <span id="treemap-scope-badge" class="scope-badge hidden"></span>
           <span id="hover-detail" class="hover-detail"></span>
           <button id="clear-selection" class="small-button" title="Clear extension filter" disabled><i data-lucide="x"></i> <span>Clear filter</span></button>
+          <button id="close-treemap-btn" class="panel-close-btn" type="button" title="Hide Treemap pane (re-open in View menu)" aria-label="Hide Treemap pane"><i data-lucide="x"></i></button>
         </div>
         <div id="treemap" class="treemap-canvas">
           <div id="empty-state" class="empty-state">
@@ -324,6 +326,37 @@
     </div>
   </div>
 
+  <div id="access-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="access-modal-title">
+    <div class="modal-card access-modal-card">
+      <div class="modal-header">
+        <div class="modal-title-wrap">
+          <span class="access-icon-pill"><i data-lucide="shield-alert"></i></span>
+          <div>
+            <h2 id="access-modal-title">Folder Access Restricted</h2>
+            <p id="access-modal-subtitle" class="modal-subtitle">DiskScope could not read all contents of this folder.</p>
+          </div>
+        </div>
+        <button id="access-modal-close" class="icon-close-btn" type="button" aria-label="Close folder access dialog"><i data-lucide="x"></i></button>
+      </div>
+      <div class="access-target-box">
+        <div class="access-target-label">Folder</div>
+        <code id="access-target-path" class="access-target-path"></code>
+        <div id="access-error-detail" class="access-error-detail"></div>
+      </div>
+      <div id="access-guidance" class="access-guidance"></div>
+      <div id="access-mac-actions" class="access-mac-actions hidden">
+        <button id="access-open-fda-btn" class="secondary-button compact-btn" type="button"><i data-lucide="lock-open"></i><span>Open Full Disk Access</span></button>
+        <button id="access-open-pane-btn" class="secondary-button compact-btn hidden" type="button"><i data-lucide="sliders-horizontal"></i><span id="access-open-pane-label">Open Privacy Pane</span></button>
+        <button id="access-picker-btn" class="secondary-button compact-btn" type="button"><i data-lucide="folder-open"></i><span>Choose Folder &amp; Retry</span></button>
+      </div>
+      <div class="modal-footer">
+        <span id="access-status-msg" class="connect-status-msg"></span>
+        <button id="access-close-btn" class="secondary-button" type="button">Close</button>
+        <button id="access-retry-btn" class="primary-button modal-primary-btn" type="button"><i data-lucide="refresh-cw"></i><span>Retry Access</span></button>
+      </div>
+    </div>
+  </div>
+
   <div id="shortcuts-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
     <div class="modal-card">
       <div class="modal-header">
@@ -344,6 +377,7 @@
           <div class="shortcut-row"><span>Quick filter folders / files</span><span class="keys"><kbd>Ctrl</kbd><kbd>F</kbd></span></div>
           <div class="shortcut-row"><span>Copy selected path(s)</span><span class="keys"><kbd>Ctrl</kbd><kbd>C</kbd></span></div>
           <div class="shortcut-row"><span>Multi-select items</span><span class="keys"><kbd>Ctrl</kbd> / <kbd>Shift</kbd> + <kbd>Click</kbd></span></div>
+          <div class="shortcut-row"><span>Stage / unstage for deletion</span><span class="keys"><kbd>Ctrl</kbd><kbd>D</kbd></span></div>
           <div class="shortcut-row"><span>Open deletion staging queue</span><span class="keys"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>D</kbd></span></div>
           <div class="shortcut-row"><span>Delete selected permanently</span><span class="keys"><kbd>Del</kbd></span></div>
         </div>
@@ -354,7 +388,9 @@
           <div class="shortcut-row"><span>Zoom out one level</span><span class="keys"><kbd>Esc</kbd> / <kbd>Scroll ↓</kbd></span></div>
           <div class="shortcut-row"><span>Retrace zoom history</span><span class="keys"><kbd>Scroll ↑</kbd></span></div>
           <div class="shortcut-row"><span>Open item in OS</span><span class="keys"><kbd>Ctrl+Click</kbd> / <kbd>Shift+Enter</kbd></span></div>
-          <div class="shortcut-row"><span>Navigate rows / expand</span><span class="keys"><kbd>↑</kbd><kbd>↓</kbd><kbd>←</kbd><kbd>→</kbd></span></div>
+          <div class="shortcut-row"><span>Move up / down rows</span><span class="keys"><kbd>↑</kbd><kbd>↓</kbd></span></div>
+          <div class="shortcut-row"><span>Up one level / into first child</span><span class="keys"><kbd>←</kbd><kbd>→</kbd></span></div>
+          <div class="shortcut-row"><span>Toggle expand / collapse</span><span class="keys"><kbd>Space</kbd></span></div>
         </div>
       </div>
     </div>
@@ -367,6 +403,7 @@
   <script src="./treemap.js"></script>
   <script src="./views.js"></script>
   <script src="./remote.js"></script>
+  <script src="./cleanup.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>

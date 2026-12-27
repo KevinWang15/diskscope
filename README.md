@@ -24,9 +24,9 @@ These are recorded from the real app by `demo/record.sh` (see [Demo recordings](
 ## Usage
 
 - **Open** (`Ctrl+O`) or use the quick-locations dropdown inside the path bar to scan a folder; **F5** rescans, **Ctrl+.** stops, **Ctrl+F** filters folders/files or largest files, and **?** opens the full shortcuts guide.
-- **All Files** shows both folders and direct files (with directories always sorted before files). Right-click any table header to toggle columns including **Modified**, **Created**, **Folders**, and **Files**.
-- **Multi-select, staging & cleanup:** Use `Ctrl/Cmd+Click`, `Shift+Click`, `Shift+↑/↓`, or `Ctrl/Cmd+A` to select multiple folders or files. Choose **Stage for deletion** to collect items across folders, largest files, or treemap tiles into the **Deletion Staging Queue** (`Ctrl+Shift+D`) to review, locate, unstage, or delete all staged items in one batch — or press **Del** / **Delete permanently…** directly. All deletions confirm once and update views economically without a full rescan. Right-click any folder and choose **Refresh folder** to rescan just that subtree.
-- Drag panel dividers to resize panes (double-click to reset).
+- **All Files** shows both folders and direct files (with directories always sorted before files). Navigate smoothly with **↑/↓** (rows), **→** (expand & enter first child), **←** (up one level without collapsing), and **Space** (toggle expand/collapse). Right-click any table header to toggle columns including **Modified**, **Created**, **Folders**, and **Files**. Click any folder's amber warning icon to retry access or jump to macOS Privacy & Security settings.
+- **Multi-select, staging & cleanup:** Use `Ctrl/Cmd+Click`, `Shift+Click`, `Shift+↑/↓`, or `Ctrl/Cmd+A` to select multiple folders or files. Press **Ctrl/Cmd+D** (or choose **Stage for deletion**) to collect items across folders, largest files, or treemap tiles into the **Deletion Staging Queue** (`Ctrl+Shift+D`) to review, locate, unstage, or delete all staged items in one batch — or press **Del** / **Delete permanently…** directly. All deletions confirm once and update views economically without a full rescan. Right-click any folder and choose **Refresh folder** to rescan just that subtree.
+- **Customizable persistent layout:** Drag panel dividers to resize panes (double-click to reset), close the **Extensions** or **Treemap** pane via its top-right **×** button, and re-open either anytime in the **View** menu. Window size, pane visibility, split ratios, visible columns, sort orders, and metric preferences are saved automatically across restarts.
 - Click treemap directory tiles to zoom in, drag to frame an area, scroll or press **Esc** to zoom out, **Ctrl/Cmd-click** or **Shift+Enter** to open, and right-click rows or tiles for contextual actions.
 - Select any extension (in the list or stacked composition bar) to filter the directory tree, largest-files view, and treemap to matching files.
 
@@ -49,7 +49,7 @@ Standalone local mode and remote client-server mode share one unified core:
 - `src/remote/` — zero-dependency X.509 v3 cert generator (`x509.js`), bundle/pin codecs (`bundle.js`), NDJSON framing (`protocol.js`), pinned TLS 1.3 mTLS transport (`mtls.js`), `RemoteAgentServer` (`server.js`), and `RemoteScanClient` (`client.js`)
 - `src/desktop/session-manager.js` & `main.js` — switches seamlessly between local `ScanService` and `RemoteScanClient` behind one Electron IPC interface while keeping the renderer strictly sandboxed (`connect-src 'none'`)
 - `src/agent/` — headless CLI/TUI (`cli.js`) and Node SEA executable builder (`build-sea.js`)
-- `renderer/` — zero-build desktop UI (`index.html`, `styles.css`, `format.js`, `treemap.js`, `views.js`, `remote.js`, `app.js`)
+- `renderer/` — zero-build desktop UI (`index.html`, `styles.css`, `format.js`, `treemap.js`, `views.js`, `remote.js`, `cleanup.js`, `app.js`)
 - `demo/` — reproducible virtual-display demo GIF recorder (`record.sh`, `record.js`, `scenes.js`, `fixtures.js`, `compose.py`) writing to `docs/demo/`
 
 ### Demo recordings

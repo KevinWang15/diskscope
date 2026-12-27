@@ -39,8 +39,7 @@
     return COLUMN_SCHEMAS[table].filter((col) => col.defaultVisible).map((col) => col.key);
   }
 
-  function loadColumnPrefs() {
-    const saved = F.loadStorage(STORAGE_COLUMNS_KEY, null);
+  function parseColumnPrefs(saved) {
     const result = {};
     for (const table of Object.keys(COLUMN_SCHEMAS)) {
       const schema = COLUMN_SCHEMAS[table];
@@ -55,9 +54,30 @@
     return result;
   }
 
+  function loadColumnPrefs() {
+    return parseColumnPrefs(F.loadStorage(STORAGE_COLUMNS_KEY, null));
+  }
+
   function createViewsController(ctx) {
     const { $, state } = ctx;
+    let programmaticDirScrollUntil = 0;
+    let lastExtTotal = 0;
+
+    function markProgrammaticDirScroll() {
+      programmaticDirScrollUntil = performance.now() + 90;
+    }
+
+    function isProgrammaticDirScroll() {
+      return performance.now() < programmaticDirScrollUntil;
+    }
     state.columns = loadColumnPrefs();
+
+    function applyColumnPrefs(saved) {
+      if (saved && typeof saved === 'object') {
+        state.columns = parseColumnPrefs(saved);
+      }
+      applyColumnLayouts();
+    }
 
     function saveColumnPrefs() {
       const plain = {};
@@ -65,6 +85,7 @@
         plain[table] = [...state.columns[table]];
       }
       F.saveStorage(STORAGE_COLUMNS_KEY, plain);
+      ctx.savePreferences?.({ columns: plain });
     }
 
     function visibleColumns(table) {
@@ -81,18 +102,18 @@
       else set.add(key);
       saveColumnPrefs();
       applyColumnLayouts();
-      renderDirectoryRows();
+      renderDirectoryRows({ anchorScroll: true, preserveOrder: true });
       renderLargest();
-      renderExtensions();
+      renderExtensions({ anchorScroll: true });
     }
 
     function resetColumns(table) {
       state.columns[table] = new Set(defaultColumnSet(table));
       saveColumnPrefs();
       applyColumnLayouts();
-      renderDirectoryRows();
+      renderDirectoryRows({ anchorScroll: true, preserveOrder: true });
       renderLargest();
-      renderExtensions();
+      renderExtensions({ anchorScroll: true });
     }
 
     function renderHeaderFor(table, element, sortAttr, activeSortKey, sortAsc) {
@@ -159,16 +180,16 @@
     }
 
     function ensureFilesLoaded(nodeId) {
-      if (state.scanning) return;
       const node = state.nodes.get(nodeId);
-      if (!node || !node.ownFileCount || state.dirFiles.has(nodeId) || state.dirFilesLoading.has(nodeId)) return;
+      if (!node || !node.complete || !node.ownFileCount || state.dirFiles.has(nodeId) || state.dirFilesLoading.has(nodeId)) return;
       const jobId = state.jobId;
       state.dirFilesLoading.add(nodeId);
       window.diskScope.listDirectoryFiles(node.path)
         .then((res) => {
           if (jobId !== state.jobId || !state.nodes.has(nodeId)) return;
           state.dirFiles.set(nodeId, Array.isArray(res?.files) ? res.files : []);
-          renderDirectoryRows();
+          renderDirectoryRows({ anchorScroll: true, preserveOrder: true });
+          ctx.onDirFilesLoaded?.(nodeId);
         })
         .catch(() => {
           if (jobId === state.jobId) state.dirFiles.set(nodeId, []);
@@ -254,25 +275,36 @@
       }
     }
 
-    function captureScrollAnchor(scrollEl, prevRows, getKey, hoveredKey, selectedKey) {
-      if (!scrollEl || !prevRows.length || scrollEl.scrollTop <= 0) return null;
-      const firstIdx = Math.max(0, Math.floor(scrollEl.scrollTop / F.ROW_HEIGHT));
-      const lastIdx = Math.min(prevRows.length, Math.ceil((scrollEl.scrollTop + scrollEl.clientHeight) / F.ROW_HEIGHT));
+    function captureScrollAnchor(scrollEl, prevRows, getKey, hoveredKey, selectedKey, pinKey = null) {
+      if (!scrollEl || !prevRows.length) return null;
+      const scrollTop = scrollEl.scrollTop;
+      const viewportH = scrollEl.clientHeight;
+      const firstIdx = Math.max(0, Math.floor(scrollTop / F.ROW_HEIGHT));
+      const lastIdx = Math.min(prevRows.length, Math.ceil((scrollTop + Math.max(F.ROW_HEIGHT, viewportH)) / F.ROW_HEIGHT));
       const visible = [];
+      let pinnedEntry = null;
       let hoveredEntry = null;
       let selectedEntry = null;
       for (let i = firstIdx; i < lastIdx; i += 1) {
         const key = getKey(prevRows[i]);
-        const rec = { key, oldIdx: i, offsetPx: i * F.ROW_HEIGHT - scrollEl.scrollTop };
+        const rec = { key, oldIdx: i, offsetPx: i * F.ROW_HEIGHT - scrollTop };
         visible.push(rec);
+        if (pinKey && key === pinKey) pinnedEntry = rec;
         if (hoveredKey && key === hoveredKey) hoveredEntry = rec;
         if (selectedKey && key === selectedKey) selectedEntry = rec;
       }
       if (!visible.length) return null;
-      return { visible, hoveredEntry, selectedEntry, visibleCount: Math.max(4, lastIdx - firstIdx) };
+      return {
+        visible,
+        pinnedEntry,
+        hoveredEntry,
+        selectedEntry,
+        scrollTop,
+        visibleCount: Math.max(4, lastIdx - firstIdx)
+      };
     }
 
-    function applyScrollAnchor(scrollEl, anchor, newRows, getKey) {
+    function applyScrollAnchor(scrollEl, anchor, newRows, getKey, { isDirScroll = false, preferSelected = false } = {}) {
       if (!anchor || !newRows.length) return;
       const tracked = new Set(anchor.visible.map((r) => r.key));
       const newIdxByKey = new Map();
@@ -283,33 +315,48 @@
           if (newIdxByKey.size === tracked.size) break;
         }
       }
-      const deltas = [];
-      for (const rec of anchor.visible) {
-        const newIdx = newIdxByKey.get(rec.key);
-        if (newIdx !== undefined) deltas.push(newIdx - rec.oldIdx);
-      }
-      if (!deltas.length) return;
-      deltas.sort((a, b) => a - b);
-      const medianDelta = deltas[deltas.length >> 1];
 
       let targetScrollTop = null;
-      const tryAnchor = (entry) => {
+      const pinUnconditional = (entry) => {
         if (!entry) return false;
         const newIdx = newIdxByKey.get(entry.key);
         if (newIdx === undefined) return false;
-        const delta = newIdx - entry.oldIdx;
-        if (Math.abs(delta - medianDelta) > anchor.visibleCount) return false;
         targetScrollTop = newIdx * F.ROW_HEIGHT - entry.offsetPx;
         return true;
       };
-      if (!tryAnchor(anchor.hoveredEntry) && !tryAnchor(anchor.selectedEntry)) {
-        if (medianDelta === 0) return;
-        targetScrollTop = scrollEl.scrollTop + medianDelta * F.ROW_HEIGHT;
+
+      // Priority:
+      // 1. Explicit pinKey (e.g. a folder row whose chevron was just clicked)
+      // 2. For the directory tree: the user's visible selected/focused row ALWAYS stays
+      //    at its exact screen Y offset, even when surrounding subtrees shift dramatically!
+      // 3. Visible hovered row (when selected item is off-screen or in extension list)
+      // 4. Median neighbor delta of visible rows (only when already scrolled past top)
+      let anchored = pinUnconditional(anchor.pinnedEntry);
+      if (!anchored && preferSelected) {
+        anchored = pinUnconditional(anchor.selectedEntry) || pinUnconditional(anchor.hoveredEntry);
+      } else if (!anchored) {
+        anchored = pinUnconditional(anchor.hoveredEntry) || pinUnconditional(anchor.selectedEntry);
       }
+      if (!anchored && anchor.scrollTop > 0) {
+        const deltas = [];
+        for (const rec of anchor.visible) {
+          const newIdx = newIdxByKey.get(rec.key);
+          if (newIdx !== undefined) deltas.push(newIdx - rec.oldIdx);
+        }
+        if (deltas.length) {
+          deltas.sort((a, b) => a - b);
+          const medianDelta = deltas[deltas.length >> 1];
+          if (medianDelta !== 0) {
+            targetScrollTop = anchor.scrollTop + medianDelta * F.ROW_HEIGHT;
+          }
+        }
+      }
+
       if (targetScrollTop === null) return;
       const maxScroll = Math.max(0, newRows.length * F.ROW_HEIGHT - scrollEl.clientHeight);
       const clamped = Math.max(0, Math.min(maxScroll, Math.round(targetScrollTop)));
       if (Math.abs(clamped - scrollEl.scrollTop) >= 1) {
+        if (isDirScroll) markProgrammaticDirScroll();
         scrollEl.scrollTop = clamped;
       }
     }
@@ -346,11 +393,11 @@
       return ordered;
     }
 
-    function flattenDirectories() {
+    function flattenDirectories(options = {}) {
       const rows = [];
       const search = computeTreeSearchMatches();
       let allowLiveResort = !state.scanning;
-      if (state.scanning) {
+      if (state.scanning && !options.preserveOrder) {
         const now = performance.now();
         if (!isInteractionFrozen(state.dirInteractUntil) && (state.lastDirSortAt === 0 || now - state.lastDirSortAt >= 1200)) {
           allowLiveResort = true;
@@ -443,7 +490,7 @@
           return `<span class="tree-name" style="--indent:${node.depth}">
             <button class="tree-toggle${expandable ? '' : ' placeholder'}" data-toggle="${node.id}" tabindex="-1" aria-label="${expanded ? 'Collapse' : 'Expand'} ${F.escapeHtml(node.name)}">${F.iconSvg(expanded ? 'chevron-down' : 'chevron-right')}</button>
             ${F.iconSvg(folderIcon)}
-            <span class="name-label">${F.escapeHtml(node.name)}</span>${rowBadge}${stagedTag}${node.error ? `<span class="error-mark" role="img" aria-label="${F.escapeHtml(node.error)}" title="${F.escapeHtml(node.error)}">${F.iconSvg('triangle-alert')}</span>` : ''}
+            <span class="name-label">${F.escapeHtml(node.name)}</span>${rowBadge}${stagedTag}${node.error ? `<button type="button" class="error-mark-btn" data-retry-access="${node.id}" tabindex="-1" aria-label="Folder access restricted: ${F.escapeHtml(node.error)}" title="${F.escapeHtml(node.error)} — Click to retry or grant access">${F.iconSvg('triangle-alert')}</button>` : ''}
           </span>`;
         }
         const { file } = entry;
@@ -497,20 +544,37 @@
       const scroll = $('#directory-scroll');
       const spacer = $('#directory-spacer');
       const container = $('#directory-rows');
-      const prevRows = state.visibleRows;
-      const anchor = options.anchorScroll
-        ? captureScrollAnchor(scroll, prevRows, (r) => r.key, state.hoveredDirKey, state.selectedKey)
-        : null;
-      const rows = flattenDirectories();
+      let rows;
       const queryActive = Boolean(state.treeQuery.trim());
+      if (options.virtualizeOnly) {
+        rows = state.visibleRows;
+      } else {
+        const prevRows = state.visibleRows;
+        const anchor = options.anchorScroll
+          ? captureScrollAnchor(scroll, prevRows, (r) => r.key, state.hoveredDirKey, state.selectedKey, options.pinKey || null)
+          : null;
+        rows = flattenDirectories(options);
+        if (!rows.length && queryActive && state.rootId !== null) {
+          spacer.style.height = '120px';
+          container.innerHTML = `<div class="empty-list">No items match “${F.escapeHtml(state.treeQuery.trim())}”.</div>`;
+          updateSortMarks();
+          return;
+        }
+        const nextHeight = `${rows.length * F.ROW_HEIGHT}px`;
+        if (spacer.style.height !== nextHeight) {
+          markProgrammaticDirScroll();
+          spacer.style.height = nextHeight;
+        }
+        if (anchor) {
+          applyScrollAnchor(scroll, anchor, rows, (r) => r.key, { isDirScroll: true, preferSelected: true });
+        }
+      }
       if (!rows.length && queryActive && state.rootId !== null) {
         spacer.style.height = '120px';
         container.innerHTML = `<div class="empty-list">No items match “${F.escapeHtml(state.treeQuery.trim())}”.</div>`;
         updateSortMarks();
         return;
       }
-      spacer.style.height = `${rows.length * F.ROW_HEIGHT}px`;
-      if (anchor) applyScrollAnchor(scroll, anchor, rows, (r) => r.key);
       const first = Math.max(0, Math.floor(scroll.scrollTop / F.ROW_HEIGHT) - 8);
       const last = Math.min(rows.length, Math.ceil((scroll.scrollTop + scroll.clientHeight) / F.ROW_HEIGHT) + 8);
       const root = state.nodes.get(state.rootId);
@@ -602,15 +666,31 @@
       updateSortMarks();
     }
 
-    function revealSelectionInTree() {
+    function revealSelectionInTree(mode = 'nearest') {
       const targetKey = state.selectedKey || (state.selectedId !== null ? `dir:${state.selectedId}` : null);
       const index = state.visibleRows.findIndex((entry) => entry.key === targetKey);
       if (index < 0) return;
       const scroll = $('#directory-scroll');
       const top = index * F.ROW_HEIGHT;
-      if (top < scroll.scrollTop || top + F.ROW_HEIGHT > scroll.scrollTop + scroll.clientHeight) {
-        scroll.scrollTop = Math.max(0, top - scroll.clientHeight / 2);
-        renderDirectoryRows();
+      const bottom = top + F.ROW_HEIGHT;
+      const viewTop = scroll.scrollTop;
+      const viewBottom = viewTop + scroll.clientHeight;
+      if (top >= viewTop && bottom <= viewBottom) return;
+
+      let nextScrollTop;
+      if (mode === 'center') {
+        nextScrollTop = top - Math.max(0, (scroll.clientHeight - F.ROW_HEIGHT) / 2);
+      } else if (top < viewTop) {
+        nextScrollTop = top;
+      } else {
+        nextScrollTop = bottom - scroll.clientHeight;
+      }
+      const maxScroll = Math.max(0, state.visibleRows.length * F.ROW_HEIGHT - scroll.clientHeight);
+      const clamped = Math.max(0, Math.min(maxScroll, Math.round(nextScrollTop)));
+      if (Math.abs(clamped - scroll.scrollTop) >= 1) {
+        markProgrammaticDirScroll();
+        scroll.scrollTop = clamped;
+        renderDirectoryRows({ virtualizeOnly: true });
       }
     }
 
@@ -777,26 +857,35 @@
 
     function renderExtensions(options = {}) {
       const m = ctx.metric();
-      const total = [...state.extensions.values()].reduce((sum, group) => sum + (group[m] || 0), 0);
-      renderCompositionBar(total);
-
       const scroll = $('#extension-scroll');
       const entire = $('#extension-rows');
-      const prevRows = state.visibleExtensionRows || [];
-      const anchor = options.anchorScroll
-        ? captureScrollAnchor(scroll, prevRows, (g) => g.extension, state.hoveredExtKey, state.highlightExtension || state.pendingExtension)
-        : null;
-      const rows = filteredExtensionsList();
-      state.visibleExtensionRows = rows;
-      entire.style.position = 'relative';
-      entire.setAttribute('aria-busy', String(state.filtering));
-
-      if (!rows.length && state.extensionQuery.trim()) {
-        entire.style.height = '100px';
-        entire.innerHTML = `<div class="empty-list">No types match “${F.escapeHtml(state.extensionQuery.trim())}”.</div>`;
+      let total = lastExtTotal;
+      let rows;
+      if (options.virtualizeOnly) {
+        rows = state.visibleExtensionRows || [];
       } else {
-        entire.style.height = `${rows.length * F.ROW_HEIGHT}px`;
-        if (anchor) applyScrollAnchor(scroll, anchor, rows, (g) => g.extension);
+        total = [...state.extensions.values()].reduce((sum, group) => sum + (group[m] || 0), 0);
+        lastExtTotal = total;
+        renderCompositionBar(total);
+
+        const prevRows = state.visibleExtensionRows || [];
+        const anchor = options.anchorScroll
+          ? captureScrollAnchor(scroll, prevRows, (g) => g.extension, state.hoveredExtKey, state.highlightExtension || state.pendingExtension)
+          : null;
+        rows = filteredExtensionsList();
+        state.visibleExtensionRows = rows;
+        entire.style.position = 'relative';
+        entire.setAttribute('aria-busy', String(state.filtering));
+        if (!rows.length && state.extensionQuery.trim()) {
+          entire.style.height = '100px';
+          entire.innerHTML = `<div class="empty-list">No types match “${F.escapeHtml(state.extensionQuery.trim())}”.</div>`;
+        } else {
+          entire.style.height = `${rows.length * F.ROW_HEIGHT}px`;
+          if (anchor) applyScrollAnchor(scroll, anchor, rows, (g) => g.extension);
+        }
+      }
+
+      if (!(!rows.length && state.extensionQuery.trim())) {
         const first = Math.max(0, Math.floor(scroll.scrollTop / F.ROW_HEIGHT) - 5);
         const last = Math.min(rows.length, Math.ceil((scroll.scrollTop + scroll.clientHeight) / F.ROW_HEIGHT) + 5);
         const cols = visibleColumns('extension');
@@ -849,18 +938,20 @@
           else cursor = cursor.nextElementSibling;
         }
       }
-      $('#extension-count').textContent = state.extensionQuery.trim()
-        ? `${rows.length}/${state.sortedExtensions.length}`
-        : `${state.sortedExtensions.length} types`;
-      const clearBtn = $('#clear-selection');
-      const filterActive = Boolean(state.highlightExtension || state.pendingExtension);
-      clearBtn.disabled = !filterActive;
-      clearBtn.classList.toggle('filter-active', filterActive);
-      const clearLabel = clearBtn.querySelector('span');
-      if (clearLabel) {
-        clearLabel.textContent = state.highlightExtension ? `Clear ${ctx.selectedExtensionLabel()}` : 'Clear filter';
+      if (!options.virtualizeOnly) {
+        $('#extension-count').textContent = state.extensionQuery.trim()
+          ? `${rows.length}/${state.sortedExtensions.length}`
+          : `${state.sortedExtensions.length} types`;
+        const clearBtn = $('#clear-selection');
+        const filterActive = Boolean(state.highlightExtension || state.pendingExtension);
+        clearBtn.disabled = !filterActive;
+        clearBtn.classList.toggle('filter-active', filterActive);
+        const clearLabel = clearBtn.querySelector('span');
+        if (clearLabel) {
+          clearLabel.textContent = state.highlightExtension ? `Clear ${ctx.selectedExtensionLabel()}` : 'Clear filter';
+        }
+        updateSortMarks();
       }
-      updateSortMarks();
     }
 
     function sortedLargestFiles(files) {
@@ -1003,7 +1094,7 @@
           </div>
           <div class="detail-actions">
             <button type="button" class="detail-action-btn" data-detail-action="copy" title="Copy selected paths">${F.iconSvg('copy')}</button>
-            ${canDelete ? `<button type="button" class="detail-action-btn${allStaged ? ' staged-active' : ''}" data-detail-action="stage" title="${allStaged ? 'Remove selected from staging' : 'Stage selected for deletion'}">${F.iconSvg('archive-x')}</button>` : ''}
+            ${canDelete ? `<button type="button" class="detail-action-btn${allStaged ? ' staged-active' : ''}" data-detail-action="stage" title="${allStaged ? 'Remove selected from staging (Ctrl+D)' : 'Stage selected for deletion (Ctrl+D)'}">${F.iconSvg('archive-x')}</button>` : ''}
             ${canDelete ? `<button type="button" class="detail-action-btn danger-icon" data-detail-action="delete" title="Delete selected permanently (Del)">${F.iconSvg('trash-2')}</button>` : ''}
           </div>
         `;
@@ -1023,7 +1114,7 @@
           <div class="detail-actions">
             ${ctx.isRemote() ? '' : `<button type="button" class="detail-action-btn" data-detail-action="reveal" title="Reveal in file manager">${F.iconSvg('folder-search')}</button>`}
             <button type="button" class="detail-action-btn" data-detail-action="copy" title="Copy path">${F.iconSvg('copy')}</button>
-            <button type="button" class="detail-action-btn${stStatus ? ' staged-active' : ''}" data-detail-action="stage" title="${stStatus === 'direct' ? 'Remove from staging' : stStatus === 'covered' ? 'Covered by staged parent folder' : 'Stage for deletion'}">${F.iconSvg('archive-x')}</button>
+            <button type="button" class="detail-action-btn${stStatus ? ' staged-active' : ''}" data-detail-action="stage" title="${stStatus === 'direct' ? 'Remove from staging (Ctrl+D)' : stStatus === 'covered' ? 'Covered by staged parent folder' : 'Stage for deletion (Ctrl+D)'}">${F.iconSvg('archive-x')}</button>
             <button type="button" class="detail-action-btn danger-icon" data-detail-action="delete" title="Delete permanently (Del)">${F.iconSvg('trash-2')}</button>
           </div>
         `;
@@ -1041,9 +1132,10 @@
             <span>${F.formatNumber(ctx.nodeFileCount(node))} files · ${F.formatNumber(ctx.nodeDirectoryCount(node))} folders${node.error ? ` · ${F.escapeHtml(node.error)}` : ''}</span>
           </div>
           <div class="detail-actions">
+            ${node.error ? `<button type="button" class="detail-action-btn warning-icon" data-detail-action="retry-access" title="Retry or grant folder access">${F.iconSvg('shield-alert')}</button>` : ''}
             ${ctx.isRemote() ? '' : `<button type="button" class="detail-action-btn" data-detail-action="reveal" title="Reveal in file manager">${F.iconSvg('folder-search')}</button>`}
             <button type="button" class="detail-action-btn" data-detail-action="copy" title="Copy path">${F.iconSvg('copy')}</button>
-            ${canDelete ? `<button type="button" class="detail-action-btn${stStatus ? ' staged-active' : ''}" data-detail-action="stage" title="${stStatus === 'direct' ? 'Remove from staging' : stStatus === 'covered' ? 'Covered by staged parent folder' : 'Stage for deletion'}">${F.iconSvg('archive-x')}</button>` : ''}
+            ${canDelete ? `<button type="button" class="detail-action-btn${stStatus ? ' staged-active' : ''}" data-detail-action="stage" title="${stStatus === 'direct' ? 'Remove from staging (Ctrl+D)' : stStatus === 'covered' ? 'Covered by staged parent folder' : 'Stage for deletion (Ctrl+D)'}">${F.iconSvg('archive-x')}</button>` : ''}
             ${canDelete ? `<button type="button" class="detail-action-btn danger-icon" data-detail-action="delete" title="Delete permanently (Del)">${F.iconSvg('trash-2')}</button>` : ''}
           </div>
         `;
@@ -1088,10 +1180,13 @@
     }
 
     return {
+      applyColumnPrefs,
       applyColumnLayouts,
       openColumnMenu,
       invalidateLiveOrder,
+      isProgrammaticDirScroll,
       ensureFilesLoaded,
+      hasOwnVisibleFiles,
       hasExpandableContent,
       renderDirectoryRows,
       revealSelectionInTree,

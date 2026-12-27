@@ -11,7 +11,11 @@ function subscribe(channel, callback) {
 contextBridge.exposeInMainWorld('diskScope', {
   getInitialState: () => ipcRenderer.invoke('app:initial-state'),
   getMetrics: () => ipcRenderer.invoke('app:metrics'),
+  loadPreferences: () => ipcRenderer.invoke('prefs:load'),
+  savePreferences: (patch) => ipcRenderer.invoke('prefs:save', patch),
   chooseDirectory: (current) => ipcRenderer.invoke('dialog:choose-directory', current),
+  requestFolderAccess: (targetPath) => ipcRenderer.invoke('dialog:request-folder-access', targetPath),
+  openPrivacySettings: (pane) => ipcRenderer.invoke('system:open-privacy-settings', pane),
   listDirectory: (directory) => ipcRenderer.invoke('fs:list-directory', directory),
   listDirectoryFiles: (directory) => ipcRenderer.invoke('fs:list-files', directory),
   startScan: (directory, options) => ipcRenderer.invoke('scan:start', directory, options),

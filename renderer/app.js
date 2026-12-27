@@ -5,11 +5,14 @@
   const $ = (selector) => document.querySelector(selector);
   const STORAGE_SETTINGS_KEY = 'diskscope.settings.v2';
   const STORAGE_LAYOUT_KEY = 'diskscope.layout.v2';
+  const STORAGE_PANES_KEY = 'diskscope.panes.v1';
   const STORAGE_RECENTS_KEY = 'diskscope.recents.v1';
   const DEFAULT_SETTINGS = { logical: false };
+  const DEFAULT_PANES = { extensions: true, treemap: true };
 
   const state = {
     mode: 'local',
+    platform: '',
     connection: { mode: 'local' },
     remoteConnect: { osTab: 'linux-x64', clientPin: '', bundleValid: false, connecting: false, inspectSeq: 0 },
     remoteBrowse: { currentDir: '', parentDir: null, selectedPath: '', entries: [] },
@@ -28,6 +31,9 @@
     expanded: new Set(),
     dirFiles: new Map(),
     dirFilesLoading: new Set(),
+    pendingSelectFirstChildOf: null,
+    accessModalNodeId: null,
+    accessRetrying: false,
     selectedId: null,
     selectedKey: null,
     selectedKeys: new Set(),
@@ -72,7 +78,6 @@
     treebox: null,
     treeItems: new Map(),
     activeTreeNodeId: null,
-    pendingZoomNodeId: null,
     canZoomOut: false,
     hoverItem: null,
     pointerInTreemap: false,
@@ -92,6 +97,8 @@
     stagingDeleting: false,
     refreshingNodes: new Set(),
     settings: { ...DEFAULT_SETTINGS },
+    panes: { ...DEFAULT_PANES },
+    layout: {},
     screenshotMode: false,
     screenshotNotified: false
   };
@@ -138,8 +145,39 @@
     else copyPath(items.map((item) => item.path).join('\n'), `${items.length} paths`);
   }
 
+  function savePreferences(patch) {
+    if (!patch || typeof patch !== 'object') return;
+    window.diskScope.savePreferences?.(patch).catch(() => {});
+  }
+
   function persistSettings() {
-    F.saveStorage(STORAGE_SETTINGS_KEY, { logical: Boolean(state.settings.logical) });
+    const settings = { logical: Boolean(state.settings.logical) };
+    F.saveStorage(STORAGE_SETTINGS_KEY, settings);
+    savePreferences({ settings });
+  }
+
+  function persistSort() {
+    savePreferences({
+      sort: {
+        dirKey: state.sortKey,
+        dirAsc: Boolean(state.sortAscending),
+        largestKey: state.largestSortKey,
+        largestAsc: Boolean(state.largestSortAscending),
+        extKey: state.extSortKey,
+        extAsc: Boolean(state.extSortAscending)
+      }
+    });
+  }
+
+  function persistLayout() {
+    F.saveStorage(STORAGE_LAYOUT_KEY, state.layout);
+    savePreferences({ layout: state.layout });
+  }
+
+  function persistPanes() {
+    const panes = { extensions: Boolean(state.panes.extensions), treemap: Boolean(state.panes.treemap) };
+    F.saveStorage(STORAGE_PANES_KEY, panes);
+    savePreferences({ panes });
   }
 
   function setStatus(text, icon, tone = 'ok') {
@@ -163,6 +201,22 @@
     return null;
   }
 
+  function buildFileItem(file, parentId = null) {
+    if (!file) return null;
+    return {
+      kind: 'file',
+      key: `file:${file.path}`,
+      parentId: parentId !== null ? parentId : (state.nodePaths.get(F.parentPathOf(file.path)) ?? null),
+      name: file.name,
+      path: file.path,
+      extension: file.extension || F.EMPTY_EXTENSION,
+      size: file[metric()] || 0,
+      logical: file.logical || 0,
+      physical: file.physical || 0,
+      isRoot: false
+    };
+  }
+
   function itemFromDirEntry(entry) {
     if (!entry) return null;
     if (entry.kind === 'dir') {
@@ -182,20 +236,7 @@
         isRoot: node.id === state.rootId
       };
     }
-    const file = entry.file;
-    if (!file) return null;
-    return {
-      kind: 'file',
-      key: `file:${file.path}`,
-      parentId: entry.parentId,
-      name: file.name,
-      path: file.path,
-      extension: file.extension || F.EMPTY_EXTENSION,
-      size: file[metric()] || 0,
-      logical: file.logical || 0,
-      physical: file.physical || 0,
-      isRoot: false
-    };
+    return buildFileItem(entry.file, entry.parentId ?? null);
   }
 
   function itemFromKey(key) {
@@ -209,38 +250,9 @@
       const filePath = key.slice(5);
       const visible = state.visibleRows.find((r) => r.key === key);
       if (visible) return itemFromDirEntry(visible);
-      const file = findFileMetadata(filePath);
-      if (!file) return null;
-      return {
-        kind: 'file',
-        key,
-        parentId: state.nodePaths.get(F.parentPathOf(filePath)) ?? null,
-        name: file.name,
-        path: file.path,
-        extension: file.extension || F.EMPTY_EXTENSION,
-        size: file[metric()] || 0,
-        logical: file.logical || 0,
-        physical: file.physical || 0,
-        isRoot: false
-      };
+      return buildFileItem(findFileMetadata(filePath));
     }
     return null;
-  }
-
-  function itemFromLargestFile(file) {
-    if (!file) return null;
-    return {
-      kind: 'file',
-      key: `file:${file.path}`,
-      parentId: state.nodePaths.get(F.parentPathOf(file.path)) ?? null,
-      name: file.name,
-      path: file.path,
-      extension: file.extension || F.EMPTY_EXTENSION,
-      size: file[metric()] || 0,
-      logical: file.logical || 0,
-      physical: file.physical || 0,
-      isRoot: false
-    };
   }
 
   function getSelectedItems() {
@@ -248,7 +260,7 @@
       const items = [];
       for (const filePath of state.selectedLargestPaths) {
         const file = state.visibleLargestFiles.find((f) => f.path === filePath) || findFileMetadata(filePath);
-        if (file) items.push(itemFromLargestFile(file));
+        if (file) items.push(buildFileItem(file));
       }
       return items;
     }
@@ -289,6 +301,7 @@
   let treemap;
   let views;
   let remote;
+  let cleanup;
 
   const ctx = {
     $,
@@ -304,25 +317,44 @@
     selectedExtensionLabel,
     showToast,
     copyPath,
+    focusTree: () => focusTree(),
     getSelectedItems,
     getRemovableTargets,
-    getStagingStatus: (...args) => getStagingStatus(...args),
-    stageItems: (...args) => stageItems(...args),
-    unstagePaths: (...args) => unstagePaths(...args),
+    getStagingStatus: (...args) => cleanup.getStagingStatus(...args),
+    stageItems: (...args) => cleanup.stageItems(...args),
+    unstagePaths: (...args) => cleanup.unstagePaths(...args),
+    buildStageMenuItem: (...args) => cleanup.buildStageMenuItem(...args),
+    openAccessModal: (...args) => cleanup.openAccessModal(...args),
+    promptDeleteItems: (...args) => cleanup.promptDeleteItems(...args),
+    applyDeletedPaths: (...args) => applyDeletedPaths(...args),
+    switchTab: (...args) => switchTab(...args),
     selectDirectory: (...args) => selectDirectory(...args),
+    selectDirectoryRowEntry: (...args) => selectDirectoryRowEntry(...args),
     selectExtension: (...args) => selectExtension(...args),
     startScan: (...args) => startScan(...args),
     refreshSubtree: (...args) => refreshSubtree(...args),
-    promptDeleteItems: (...args) => promptDeleteItems(...args),
     applyBackendSession: (...args) => applyBackendSession(...args),
     updateToolbarControls: () => updateToolbarControls(),
     closeAllPopovers: () => closeAllPopovers(),
-    showContextMenu: (...args) => showContextMenu(...args)
+    showContextMenu: (...args) => showContextMenu(...args),
+    savePreferences: (patch) => savePreferences(patch),
+    renderDirectoryRows: (...args) => views.renderDirectoryRows(...args),
+    renderLargest: (...args) => views.renderLargest(...args),
+    updateSelectionDetail: (...args) => views.updateSelectionDetail(...args),
+    ensureFilesLoaded: (...args) => views.ensureFilesLoaded(...args),
+    revealSelectionInTree: (...args) => views.revealSelectionInTree(...args),
+    onDirFilesLoaded: (nodeId) => {
+      if (state.pendingSelectFirstChildOf === nodeId && state.selectedKey === `dir:${nodeId}`) {
+        state.pendingSelectFirstChildOf = null;
+        selectFirstDirectChildOf(nodeId);
+      }
+    }
   };
 
   treemap = window.DiskScopeTreemap.createTreemapController(ctx);
   views = window.DiskScopeViews.createViewsController(ctx);
   remote = window.DiskScopeRemote.createRemoteController(ctx);
+  cleanup = window.DiskScopeCleanup.createCleanupController(ctx);
 
   function canZoomInSelection() {
     const selectedItem = state.treeItems.get(state.selectedId);
@@ -333,9 +365,13 @@
     );
   }
 
+  function canZoomOutTreemap() {
+    return Boolean(state.treebox && state.canZoomOut);
+  }
+
   function updateToolbarControls() {
     $('#up-button').disabled = !F.parentPathOf(state.directory);
-    $('#zoom-out-button').disabled = !state.canZoomOut;
+    $('#zoom-out-button').disabled = !canZoomOutTreemap();
     $('#zoom-in-button').disabled = !canZoomInSelection();
     $('#metric-allocated').classList.toggle('active', !state.settings.logical);
     $('#metric-logical').classList.toggle('active', state.settings.logical);
@@ -377,29 +413,62 @@
     if (!state.uiTimer) state.uiTimer = setTimeout(update, 220);
   }
 
+  function focusTree() {
+    $('#directory-scroll')?.focus({ preventScroll: true });
+  }
+
+  function parseNodeErrorCount(errStr) {
+    if (!errStr) return 0;
+    const match = /^(\d+)\s+unreadable\s+entr/i.exec(String(errStr).trim());
+    return match ? Number(match[1]) : 1;
+  }
+
+  function adjustAncestorErrors(startParentId, deltaErrors) {
+    if (!deltaErrors) return;
+    let anc = state.nodes.get(startParentId);
+    while (anc) {
+      if (!anc.error || /^\d+\s+unreadable\s+entr/i.test(String(anc.error).trim())) {
+        const nextCount = Math.max(0, parseNodeErrorCount(anc.error) + deltaErrors);
+        anc.error = nextCount > 0 ? `${nextCount} unreadable entr${nextCount === 1 ? 'y' : 'ies'}` : null;
+      }
+      anc = state.nodes.get(anc.parentId);
+    }
+    state.progress.totalErrors = Math.max(0, (state.progress.totalErrors || 0) + deltaErrors);
+  }
+
+  function selectFirstDirectChildOf(parentId) {
+    const curIdx = state.visibleRows.findIndex((row) => row.key === `dir:${parentId}`);
+    if (curIdx < 0) return false;
+    const next = state.visibleRows[curIdx + 1];
+    if (!next) return false;
+    const isDirectChild = (next.kind === 'dir' && next.node.parentId === parentId)
+      || (next.kind === 'file' && next.parentId === parentId);
+    if (!isDirectChild) return false;
+    selectDirectoryRowEntry(next, { zoom: false, revealMode: 'nearest' });
+    views.revealSelectionInTree('nearest');
+    return true;
+  }
+
   function selectDirectory(id, options = {}) {
     if (!state.nodes.has(id)) return;
     const key = `dir:${id}`;
+    state.pendingSelectFirstChildOf = null;
     state.selectedId = id;
     state.selectedKey = key;
     state.selectedKeys = new Set([key]);
     state.selectionAnchorKey = key;
     views.expandAncestors(id);
-    views.renderDirectoryRows();
-    views.revealSelectionInTree();
+    views.renderDirectoryRows({
+      anchorScroll: options.anchorScroll !== false,
+      preserveOrder: Boolean(options.preserveOrder)
+    });
+    views.revealSelectionInTree(options.revealMode || (options.zoom === false ? 'nearest' : 'center'));
     views.renderExtensions();
     views.updateSelectionDetail();
     updateSelectionStatusBar();
     if (options.zoom !== false) {
       treemap.renderBreadcrumb(id);
-      const item = state.treeItems.get(id);
-      if (state.treebox && id === state.rootId) {
-        state.pendingZoomNodeId = null;
-        state.treebox.zoomTo(null).catch(() => {});
-      } else if (state.treebox && item?.children?.length) {
-        state.pendingZoomNodeId = id;
-        state.treebox.zoomTo(item).catch(() => { state.pendingZoomNodeId = null; });
-      }
+      treemap.zoomToNode(id);
     } else if (options.updateBreadcrumb) {
       treemap.renderBreadcrumb(id);
     }
@@ -440,10 +509,15 @@
     const toggle = Boolean(event.ctrlKey || event.metaKey);
 
     if (!shift && !toggle && entry.kind === 'dir') {
-      selectDirectory(entry.id, { zoom: event.zoom !== false });
+      selectDirectory(entry.id, {
+        zoom: event.zoom !== false,
+        preserveOrder: true,
+        revealMode: event.revealMode || 'nearest'
+      });
       return;
     }
 
+    state.pendingSelectFirstChildOf = null;
     const res = applyMultiSelect({
       orderedKeys: state.visibleRows.map((r) => r.key),
       selectedSet: state.selectedKeys,
@@ -456,7 +530,7 @@
     state.selectionAnchorKey = res.anchorKey;
     const focused = state.visibleRows.find((r) => r.key === state.selectedKey) || entry;
     state.selectedId = focused.kind === 'dir' ? focused.id : focused.parentId;
-    views.renderDirectoryRows();
+    views.renderDirectoryRows({ anchorScroll: true, preserveOrder: true });
     views.updateSelectionDetail();
     updateSelectionStatusBar();
     updateToolbarControls();
@@ -496,7 +570,7 @@
     state.selectedKeys = new Set(list.map((r) => r.key));
     state.selectedKey = list[0].key;
     state.selectionAnchorKey = list[0].key;
-    views.renderDirectoryRows();
+    views.renderDirectoryRows({ anchorScroll: true, preserveOrder: true });
     views.updateSelectionDetail();
     updateSelectionStatusBar();
   }
@@ -710,7 +784,7 @@
     updateStatus();
     treemap.renderBreadcrumb(state.activeTreeNodeId);
     treemap.scheduleBuild(true);
-    updateStagingButton();
+    cleanup.updateStagingButton();
     updateToolbarControls();
   }
 
@@ -740,6 +814,7 @@
           state.expanded.delete(sub.id);
           state.dirFiles.delete(sub.id);
         }
+        const removedErrors = parseNodeErrorCount(dirNode.error);
         const parent = state.nodes.get(parentId);
         if (parent) {
           parent.children = parent.children.filter((cid) => cid !== dirId);
@@ -753,6 +828,7 @@
           affectedAncestors.add(anc.id);
           anc = state.nodes.get(anc.parentId);
         }
+        adjustAncestorErrors(parentId, -removedErrors);
         state.progress.totalLogical = Math.max(0, state.progress.totalLogical - (dirNode.logical || 0));
         state.progress.totalPhysical = Math.max(0, state.progress.totalPhysical - (dirNode.physical || 0));
         state.progress.totalFiles = Math.max(0, state.progress.totalFiles - (dirNode.fileCount || 0));
@@ -815,17 +891,10 @@
       if (kept.length) state.largestByExtension.set(ext, kept);
       else state.largestByExtension.delete(ext);
     }
-    let stagedChanged = false;
-    for (const stagedPath of [...state.staged.keys()]) {
-      if (isRemovedPath(stagedPath)) {
-        state.staged.delete(stagedPath);
-        stagedChanged = true;
-      }
-    }
-    if (stagedChanged) updateStagingButton();
+    const stagedChanged = cleanup.pruneRemovedPaths(isRemovedPath);
 
     finalizeTreeMutation(affectedAncestors, fallbackNodeId);
-    if (stagedChanged && !$('#staging-modal').classList.contains('hidden')) renderStagingModal();
+    if (stagedChanged && !$('#staging-modal').classList.contains('hidden')) cleanup.renderStagingModal();
     return freedBytes;
   }
 
@@ -866,6 +935,7 @@
       const oldLogical = currentNode.logical || 0;
       const oldPhysical = currentNode.physical || 0;
       const oldFileCount = currentNode.fileCount || 0;
+      const oldErrorCount = parseNodeErrorCount(currentNode.error);
       const oldDescendantDirs = oldSubtree.length - 1;
 
       for (const sub of oldSubtree) {
@@ -929,6 +999,7 @@
       const deltaPhysical = (currentNode.physical || 0) - oldPhysical;
       const deltaFiles = (currentNode.fileCount || 0) - oldFileCount;
       const deltaDirs = newDescendantDirs - oldDescendantDirs;
+      const deltaErrors = parseNodeErrorCount(currentNode.error) - oldErrorCount;
 
       const affectedAncestors = new Set();
       let anc = state.nodes.get(parentId);
@@ -941,6 +1012,7 @@
         affectedAncestors.add(anc.id);
         anc = state.nodes.get(anc.parentId);
       }
+      adjustAncestorErrors(parentId, deltaErrors);
       state.progress.totalLogical = Math.max(0, state.progress.totalLogical + deltaLogical);
       state.progress.totalPhysical = Math.max(0, state.progress.totalPhysical + deltaPhysical);
       state.progress.totalFiles = Math.max(0, state.progress.totalFiles + deltaFiles);
@@ -963,8 +1035,11 @@
       if (!options.silent) {
         showToast(`Refreshed “${currentNode.name}” · ${F.formatBytes(nodeSize(currentNode))} (${F.formatNumber(currentNode.fileCount)} files)`, 2600);
       }
+      return { ok: true, missing: false, error: currentNode.error || null, node: currentNode };
     } catch (error) {
-      if (!options.silent) showToast(`Could not refresh “${nodeName}”: ${F.stripIpcError(error)}`, 4500);
+      const message = F.stripIpcError(error);
+      if (!options.silent) showToast(`Could not refresh “${nodeName}”: ${message}`, 4500);
+      return { ok: false, missing: false, error: message, node: state.nodes.get(nodeId) || null };
     } finally {
       state.refreshingNodes.delete(nodeId);
       if (!state.scanning && state.refreshingNodes.size === 0) setStatus('Ready', 'check-circle-2');
@@ -975,487 +1050,6 @@
     const pruned = F.pruneNestedItems(dirItems.filter((item) => item.kind === 'dir' && item.id !== undefined));
     for (const item of pruned) {
       await refreshSubtree(item.id);
-    }
-  }
-
-  // Direct Permanent Delete Modal
-  function closeDeleteModal() {
-    if (state.deleting) return;
-    state.pendingDeleteItems = [];
-    $('#delete-modal').classList.add('hidden');
-  }
-
-  function promptDeleteItems(rawItems) {
-    if (state.scanning) {
-      showToast('Wait for the scan to finish or stop it before deleting items.', 2800);
-      return;
-    }
-    const targets = getRemovableTargets(rawItems);
-    if (!targets.length) {
-      showToast('The scan root cannot be deleted directly.', 2500);
-      return;
-    }
-    closeAllPopovers();
-    state.pendingDeleteItems = targets;
-
-    const dirs = targets.filter((item) => item.kind === 'dir').length;
-    const files = targets.length - dirs;
-    const actualSize = (item) => (item.kind === 'dir' && Number.isFinite(item.fullSize) ? item.fullSize : (item.size || 0));
-    const totalSize = targets.reduce((sum, item) => sum + actualSize(item), 0);
-
-    $('#delete-modal-title').textContent = targets.length === 1
-      ? `Permanently delete “${targets[0].name}”?`
-      : `Permanently delete ${targets.length} items?`;
-    $('#delete-modal-subtitle').textContent = isRemote()
-      ? `Files are removed directly on remote host ${state.connection.hostname || state.connection.host} without using Trash or Recycle Bin.`
-      : 'Files are removed directly from disk without using the Recycle Bin or Trash.';
-    $('#delete-warning-banner').innerHTML = state.highlightExtension && dirs > 0
-      ? `${F.iconSvg('triangle-alert')}<span>This permanently deletes the selected items and <strong>cannot be undone</strong>. Deleting a folder removes <strong>all</strong> files inside it, not only ${F.escapeHtml(selectedExtensionLabel())} files.</span>`
-      : `${F.iconSvg('triangle-alert')}<span>This action permanently deletes the selected items and <strong>cannot be undone</strong>.</span>`;
-
-    const maxShown = 50;
-    const shown = targets.slice(0, maxShown);
-    const listHtml = shown.map((item) => `
-      <div class="delete-target-row${item.kind === 'file' ? ' is-file' : ''}">
-        ${F.iconSvg(item.kind === 'dir' ? 'folder' : 'file')}
-        <div class="delete-target-info">
-          <span class="delete-target-name">${F.escapeHtml(item.name)}</span>
-          <span class="delete-target-path">${F.escapeHtml(item.path)}</span>
-        </div>
-        <span class="delete-target-size">${F.formatBytes(actualSize(item))}</span>
-      </div>
-    `);
-    if (targets.length > maxShown) {
-      listHtml.push(`<div class="delete-target-row"><div class="delete-target-info"><span class="delete-target-path">+ ${targets.length - maxShown} more items</span></div></div>`);
-    }
-    $('#delete-target-list').innerHTML = listHtml.join('');
-
-    const countParts = [];
-    if (dirs) countParts.push(`${dirs} folder${dirs === 1 ? '' : 's'}`);
-    if (files) countParts.push(`${files} file${files === 1 ? '' : 's'}`);
-    $('#delete-summary-count').textContent = countParts.join(' · ');
-    $('#delete-summary-size').textContent = `${F.formatBytes(totalSize, true)} to free`;
-
-    $('#delete-status-msg').textContent = '';
-    $('#delete-status-msg').className = 'connect-status-msg';
-    $('#delete-confirm-btn').disabled = false;
-    $('#delete-cancel-btn').disabled = false;
-    $('#delete-modal').classList.remove('hidden');
-    $('#delete-cancel-btn').focus();
-  }
-
-  async function confirmDelete() {
-    if (state.deleting || !state.pendingDeleteItems.length) return;
-    const targets = state.pendingDeleteItems.slice();
-    const metaByPath = new Map(targets.map((item) => [item.path, item]));
-    const paths = targets.map((item) => item.path);
-
-    state.deleting = true;
-    $('#delete-confirm-btn').disabled = true;
-    $('#delete-cancel-btn').disabled = true;
-    $('#delete-status-msg').textContent = 'Deleting permanently…';
-    $('#delete-status-msg').className = 'connect-status-msg';
-
-    try {
-      const result = await window.diskScope.deletePaths(paths);
-      const deleted = Array.isArray(result?.deleted) ? result.deleted : [];
-      const failed = Array.isArray(result?.failed) ? result.failed : [];
-
-      const freed = deleted.length ? applyDeletedPaths(deleted, metaByPath) : 0;
-
-      // For any folder whose removal failed partway, refresh just that subtree economically.
-      const partialRefreshIds = [];
-      for (const failure of failed) {
-        const nodeId = state.nodePaths.get(failure.path);
-        if (nodeId !== undefined && nodeId !== state.rootId) partialRefreshIds.push(nodeId);
-      }
-
-      state.deleting = false;
-      state.pendingDeleteItems = [];
-      $('#delete-modal').classList.add('hidden');
-
-      if (failed.length && deleted.length) {
-        showToast(`Deleted ${deleted.length} item${deleted.length === 1 ? '' : 's'} (${F.formatBytes(freed)}) · ${failed.length} failed: ${failed[0].error}`, 5500);
-      } else if (failed.length) {
-        showToast(`Could not delete: ${failed[0].error}`, 5000);
-      } else {
-        showToast(`Deleted ${deleted.length} item${deleted.length === 1 ? '' : 's'} · Freed ${F.formatBytes(freed)}`, 3400);
-      }
-
-      for (const id of partialRefreshIds) {
-        refreshSubtree(id, { silent: true });
-      }
-    } catch (error) {
-      state.deleting = false;
-      $('#delete-confirm-btn').disabled = false;
-      $('#delete-cancel-btn').disabled = false;
-      $('#delete-status-msg').textContent = F.stripIpcError(error);
-      $('#delete-status-msg').className = 'connect-status-msg error';
-    }
-  }
-
-  // Deletion Staging Queue (pure UI batch cleanup workflow)
-  function getStagingStatus(targetPath) {
-    if (!targetPath || !state.staged.size) return null;
-    if (state.staged.has(targetPath)) return 'direct';
-    for (const entry of state.staged.values()) {
-      if (entry.kind === 'dir' && F.isPathInside(targetPath, entry.path)) return 'covered';
-    }
-    return null;
-  }
-
-  function stagedItemMetrics(entry) {
-    const activeMetric = metric();
-    if (entry.kind === 'dir') {
-      const nodeId = state.nodePaths.get(entry.path);
-      const node = nodeId !== undefined ? state.nodes.get(nodeId) : null;
-      if (node) {
-        return {
-          logical: node.logical || 0,
-          physical: node.physical || 0,
-          fileCount: node.fileCount || 0,
-          size: node[activeMetric] || 0
-        };
-      }
-    }
-    return {
-      logical: entry.logical || 0,
-      physical: entry.physical || 0,
-      fileCount: entry.fileCount || 0,
-      size: entry[activeMetric] || 0
-    };
-  }
-
-  function stagedTotals() {
-    let dirs = 0;
-    let files = 0;
-    let totalSize = 0;
-    for (const entry of state.staged.values()) {
-      if (entry.kind === 'dir') dirs += 1;
-      else files += 1;
-      totalSize += stagedItemMetrics(entry).size;
-    }
-    return { count: state.staged.size, dirs, files, totalSize };
-  }
-
-  function updateStagingButton() {
-    const btn = $('#staging-button');
-    const badge = $('#staging-count-badge');
-    const label = $('#staging-button-label');
-    const { count, totalSize } = stagedTotals();
-    btn.classList.toggle('has-staged', count > 0);
-    badge.classList.toggle('hidden', count === 0);
-    badge.textContent = String(count);
-    label.textContent = count > 0 ? F.formatBytes(totalSize) : 'Staging';
-    btn.title = count > 0
-      ? `Deletion staging queue: ${count} item${count === 1 ? '' : 's'} (${F.formatBytes(totalSize)}) — Ctrl+Shift+D`
-      : 'Deletion staging queue (Ctrl+Shift+D)';
-  }
-
-  function refreshStagingDependents() {
-    updateStagingButton();
-    views.renderDirectoryRows();
-    views.renderLargest();
-    views.updateSelectionDetail();
-    if (!$('#staging-modal').classList.contains('hidden')) renderStagingModal();
-  }
-
-  function stageItems(rawItems) {
-    const targets = getRemovableTargets(rawItems);
-    if (!targets.length) {
-      showToast('The scan root cannot be staged for deletion.', 2500);
-      return;
-    }
-
-    let added = 0;
-    let alreadyCovered = 0;
-    let absorbed = 0;
-    let addedBytes = 0;
-
-    for (const item of targets) {
-      const existingStatus = getStagingStatus(item.path);
-      if (existingStatus === 'direct' || existingStatus === 'covered') {
-        alreadyCovered += 1;
-        continue;
-      }
-      if (item.kind === 'dir') {
-        for (const existingPath of [...state.staged.keys()]) {
-          if (F.isPathInside(existingPath, item.path)) {
-            state.staged.delete(existingPath);
-            absorbed += 1;
-          }
-        }
-      }
-      const entry = {
-        kind: item.kind,
-        name: item.name,
-        path: item.path,
-        logical: item.logical || 0,
-        physical: item.physical || 0,
-        fileCount: item.fileCount || 0,
-        extension: item.extension || F.EMPTY_EXTENSION,
-        error: null
-      };
-      state.staged.set(item.path, entry);
-      added += 1;
-      addedBytes += stagedItemMetrics(entry).size;
-    }
-
-    state.stagingConfirming = false;
-    refreshStagingDependents();
-
-    if (added > 0) {
-      const note = absorbed ? ` (merged ${absorbed} nested staged item${absorbed === 1 ? '' : 's'})` : '';
-      showToast(`Staged ${added} item${added === 1 ? '' : 's'} (${F.formatBytes(addedBytes)}) for deletion${note}`, 2600);
-    } else if (alreadyCovered > 0) {
-      showToast('Already staged for deletion', 1800);
-    }
-  }
-
-  function unstagePaths(paths, silent = false) {
-    let removed = 0;
-    for (const p of paths) {
-      if (state.staged.delete(p)) removed += 1;
-    }
-    if (!removed) return;
-    state.stagingConfirming = false;
-    refreshStagingDependents();
-    if (!silent) showToast(`Removed ${removed} item${removed === 1 ? '' : 's'} from staging`, 1800);
-  }
-
-  function clearStaging() {
-    if (!state.staged.size || state.stagingDeleting) return;
-    const count = state.staged.size;
-    state.staged.clear();
-    state.stagingConfirming = false;
-    refreshStagingDependents();
-    showToast(`Cleared ${count} staged item${count === 1 ? '' : 's'}`, 1800);
-  }
-
-  function toggleStageSelection(rawItems = getSelectedItems()) {
-    const removable = getRemovableTargets(rawItems);
-    if (!removable.length) return;
-    const allDirect = removable.every((item) => getStagingStatus(item.path) === 'direct');
-    if (allDirect) unstagePaths(removable.map((item) => item.path));
-    else stageItems(removable);
-  }
-
-  function buildStageMenuItem(rawItems, singleLabelKind = null) {
-    const removable = getRemovableTargets(rawItems);
-    if (!removable.length) {
-      return { label: singleLabelKind ? `Stage ${singleLabelKind} for deletion` : 'Stage for deletion', icon: 'archive-x', disabled: true };
-    }
-    const directPaths = removable.filter((item) => getStagingStatus(item.path) === 'direct').map((item) => item.path);
-    const unstaged = removable.filter((item) => !getStagingStatus(item.path));
-
-    if (removable.length === 1) {
-      const status = getStagingStatus(removable[0].path);
-      if (status === 'direct') {
-        return { label: 'Remove from staging', icon: 'x', action: () => unstagePaths([removable[0].path]) };
-      }
-      if (status === 'covered') {
-        return { label: 'Covered by staged parent folder', icon: 'archive-x', disabled: true };
-      }
-      return { label: singleLabelKind ? `Stage ${singleLabelKind} for deletion` : 'Stage for deletion', icon: 'archive-x', action: () => stageItems(removable) };
-    }
-
-    if (unstaged.length === 0 && directPaths.length > 0) {
-      return { label: `Remove ${directPaths.length} items from staging`, icon: 'x', action: () => unstagePaths(directPaths) };
-    }
-    if (unstaged.length === 0) {
-      return { label: 'All selected already covered in staging', icon: 'archive-x', disabled: true };
-    }
-    return {
-      label: unstaged.length === removable.length
-        ? `Stage ${unstaged.length} items for deletion`
-        : `Stage ${unstaged.length} remaining for deletion`,
-      icon: 'archive-x',
-      action: () => stageItems(unstaged)
-    };
-  }
-
-  function locateStagedItem(targetPath) {
-    closeStagingModal();
-    switchTab('all');
-    const dirId = state.nodePaths.get(targetPath);
-    if (dirId !== undefined) {
-      selectDirectory(dirId);
-      return;
-    }
-    const parentId = state.nodePaths.get(F.parentPathOf(targetPath));
-    if (parentId !== undefined) {
-      state.expanded.add(parentId);
-      views.ensureFilesLoaded(parentId);
-      selectDirectory(parentId, { zoom: false });
-      const fileKey = `file:${targetPath}`;
-      const match = state.visibleRows.find((r) => r.key === fileKey);
-      if (match) {
-        selectDirectoryRowEntry(match, { zoom: false });
-        views.revealSelectionInTree();
-      }
-    } else {
-      showToast('Item is outside the currently scanned folder.', 2400);
-    }
-  }
-
-  function renderStagingModal() {
-    const { count, dirs, files, totalSize } = stagedTotals();
-    const hostSuffix = isRemote() ? ` · Remote host: ${state.connection.hostname || state.connection.host}` : '';
-    $('#staging-modal-subtitle').textContent = count
-      ? `${count} item${count === 1 ? '' : 's'} queued for permanent removal${hostSuffix}`
-      : `Review staged folders and files before permanently deleting them${hostSuffix}.`;
-
-    const query = state.stagingQuery.trim().toLowerCase();
-    const items = [...state.staged.values()]
-      .map((entry) => ({ entry, metrics: stagedItemMetrics(entry) }))
-      .filter(({ entry }) => !query || entry.name.toLowerCase().includes(query) || entry.path.toLowerCase().includes(query));
-
-    items.sort((a, b) => {
-      if (state.stagingSort === 'name') return a.entry.name.localeCompare(b.entry.name, undefined, { numeric: true });
-      return (b.metrics.size - a.metrics.size) || a.entry.name.localeCompare(b.entry.name);
-    });
-
-    $('#staging-toolbar').classList.toggle('hidden', count === 0);
-    $('#staging-sort-label').textContent = state.stagingSort === 'size' ? 'Sort: Size' : 'Sort: Name';
-    $('#staging-clear-btn').disabled = count === 0 || state.stagingDeleting;
-    $('#staging-sort-btn').disabled = count < 2;
-
-    const listEl = $('#staging-list');
-    if (count === 0) {
-      listEl.innerHTML = `
-        <div class="staging-empty">
-          ${F.iconSvg('list-checks')}
-          <strong>Deletion staging queue is empty</strong>
-          <span>Right-click any folder, file, or treemap tile and choose <b>Stage for deletion</b> to collect items here before permanently removing them in one batch.</span>
-        </div>
-      `;
-    } else if (!items.length) {
-      listEl.innerHTML = `<div class="empty-list">No staged items match “${F.escapeHtml(state.stagingQuery.trim())}”.</div>`;
-    } else {
-      listEl.innerHTML = items.map(({ entry, metrics }) => {
-        const isFile = entry.kind === 'file';
-        const color = isFile ? F.colorForExtension(entry.extension) : '';
-        const meta = isFile
-          ? F.displayExtension(entry.extension)
-          : `${F.formatNumber(metrics.fileCount)} file${metrics.fileCount === 1 ? '' : 's'}`;
-        const canLocate = state.nodePaths.has(entry.path) || state.nodePaths.has(F.parentPathOf(entry.path));
-        return `
-          <div class="staging-item${isFile ? ' is-file' : ''}${entry.error ? ' has-error' : ''}" data-staged-path="${F.escapeHtml(entry.path)}"${color ? ` style="--item-color:${color}"` : ''}>
-            <span class="staging-item-icon">${F.iconSvg(isFile ? 'file' : 'folder')}</span>
-            <div class="staging-item-info">
-              <div class="staging-item-top">
-                <span class="staging-item-name" title="${F.escapeHtml(entry.name)}">${F.escapeHtml(entry.name)}</span>
-                <span class="staging-item-meta">${F.escapeHtml(meta)}</span>
-              </div>
-              <span class="staging-item-path" title="${F.escapeHtml(entry.path)}">${F.escapeHtml(entry.path)}</span>
-              ${entry.error ? `<span class="staging-item-error">${F.escapeHtml(entry.error)}</span>` : ''}
-            </div>
-            <span class="staging-item-size" title="${F.formatNumber(metrics.size)} bytes">${F.formatBytes(metrics.size)}</span>
-            <div class="staging-item-actions">
-              ${canLocate ? `<button type="button" class="staging-row-btn" data-staging-locate="${F.escapeHtml(entry.path)}" title="Locate in All Files">${F.iconSvg('locate-fixed')}</button>` : ''}
-              <button type="button" class="staging-row-btn remove-btn" data-staging-remove="${F.escapeHtml(entry.path)}" title="Remove from staging"${state.stagingDeleting ? ' disabled' : ''}>${F.iconSvg('x')}</button>
-            </div>
-          </div>
-        `;
-      }).join('');
-    }
-
-    const parts = [];
-    if (dirs) parts.push(`${dirs} folder${dirs === 1 ? '' : 's'}`);
-    if (files) parts.push(`${files} file${files === 1 ? '' : 's'}`);
-    $('#staging-summary-count').textContent = parts.length ? parts.join(' · ') : '0 items staged';
-    $('#staging-summary-size').textContent = `${F.formatBytes(totalSize, true)} to reclaim`;
-
-    const confirming = state.stagingConfirming && count > 0;
-    $('#staging-confirm-banner').classList.toggle('hidden', !confirming);
-    if (confirming) {
-      const hostNote = isRemote() ? ` on remote host <strong>${F.escapeHtml(state.connection.hostname || state.connection.host)}</strong>` : '';
-      $('#staging-confirm-text').innerHTML = `This permanently deletes <strong>${count} staged item${count === 1 ? '' : 's'}</strong> (${F.formatBytes(totalSize, true)})${hostNote} directly from disk without using the Recycle Bin or Trash, and <strong>cannot be undone</strong>.`;
-      $('#staging-confirm-btn-label').textContent = `Delete ${count} Item${count === 1 ? '' : 's'} Permanently`;
-    }
-
-    $('#staging-actions-default').classList.toggle('hidden', confirming);
-    $('#staging-actions-confirm').classList.toggle('hidden', !confirming);
-    $('#staging-delete-trigger-btn').disabled = count === 0 || state.scanning || state.stagingDeleting;
-    $('#staging-confirm-delete-btn').disabled = state.stagingDeleting;
-    $('#staging-confirm-back-btn').disabled = state.stagingDeleting;
-    $('#staging-close-btn').disabled = state.stagingDeleting;
-  }
-
-  function openStagingModal() {
-    closeAllPopovers();
-    state.stagingConfirming = false;
-    $('#staging-status-msg').textContent = '';
-    $('#staging-status-msg').className = 'connect-status-msg';
-    renderStagingModal();
-    $('#staging-modal').classList.remove('hidden');
-  }
-
-  function closeStagingModal() {
-    if (state.stagingDeleting) return;
-    state.stagingConfirming = false;
-    $('#staging-modal').classList.add('hidden');
-  }
-
-  async function executeStagedDelete() {
-    if (state.stagingDeleting || !state.staged.size) return;
-    if (state.scanning) {
-      showToast('Wait for the scan to finish or stop it before deleting staged items.', 2800);
-      return;
-    }
-
-    const entries = [...state.staged.values()];
-    const metaByPath = new Map(entries.map((entry) => {
-      const metrics = stagedItemMetrics(entry);
-      return [entry.path, { ...entry, ...metrics }];
-    }));
-    const paths = entries.map((entry) => entry.path);
-
-    state.stagingDeleting = true;
-    $('#staging-status-msg').textContent = `Deleting ${paths.length} staged item${paths.length === 1 ? '' : 's'}…`;
-    $('#staging-status-msg').className = 'connect-status-msg';
-    renderStagingModal();
-
-    try {
-      const result = await window.diskScope.deletePaths(paths);
-      const deleted = Array.isArray(result?.deleted) ? result.deleted : [];
-      const failed = Array.isArray(result?.failed) ? result.failed : [];
-
-      for (const entry of state.staged.values()) entry.error = null;
-      const freed = deleted.length ? applyDeletedPaths(deleted, metaByPath) : 0;
-
-      const partialRefreshIds = [];
-      for (const failure of failed) {
-        const entry = state.staged.get(failure.path);
-        if (entry) entry.error = failure.error;
-        const nodeId = state.nodePaths.get(failure.path);
-        if (nodeId !== undefined && nodeId !== state.rootId) partialRefreshIds.push(nodeId);
-      }
-
-      state.stagingDeleting = false;
-      state.stagingConfirming = false;
-      refreshStagingDependents();
-
-      if (failed.length === 0) {
-        $('#staging-modal').classList.add('hidden');
-        showToast(`Deleted ${deleted.length} staged item${deleted.length === 1 ? '' : 's'} · Freed ${F.formatBytes(freed)}`, 3600);
-      } else {
-        $('#staging-status-msg').textContent = `${deleted.length} deleted, ${failed.length} failed`;
-        $('#staging-status-msg').className = 'connect-status-msg error';
-        renderStagingModal();
-        showToast(deleted.length
-          ? `Deleted ${deleted.length} staged item${deleted.length === 1 ? '' : 's'} (${F.formatBytes(freed)}) · ${failed.length} failed`
-          : `Could not delete staged items: ${failed[0].error}`, 5200);
-      }
-
-      for (const id of partialRefreshIds) {
-        refreshSubtree(id, { silent: true });
-      }
-    } catch (error) {
-      state.stagingDeleting = false;
-      $('#staging-status-msg').textContent = F.stripIpcError(error);
-      $('#staging-status-msg').className = 'connect-status-msg error';
-      renderStagingModal();
     }
   }
 
@@ -1472,6 +1066,8 @@
     state.expanded.clear();
     state.dirFiles.clear();
     state.dirFilesLoading.clear();
+    state.pendingSelectFirstChildOf = null;
+    cleanup.resetAccessModal();
     state.refreshingNodes.clear();
     state.rootId = null;
     state.selectedId = null;
@@ -1483,7 +1079,6 @@
     state.largestAnchorPath = null;
     state.visibleLargestFiles = [];
     state.activeTreeNodeId = null;
-    state.pendingZoomNodeId = null;
     state.canZoomOut = false;
     state.highlightExtension = null;
     state.highlightTotals = null;
@@ -1567,6 +1162,7 @@
     if (!directory || isRemote()) return;
     state.recents = [directory, ...state.recents.filter((entry) => entry !== directory)].slice(0, 6);
     F.saveStorage(STORAGE_RECENTS_KEY, state.recents);
+    savePreferences({ recents: state.recents });
   }
 
   async function startScan(directory = state.directory) {
@@ -1654,18 +1250,16 @@
     scheduleUiUpdate(true);
     views.renderLargest();
     updateStatus();
-    updateStagingButton();
-    if (!$('#staging-modal').classList.contains('hidden')) renderStagingModal();
+    cleanup.onScanFinished();
     if (queuedExtension) selectExtension(queuedExtension, false);
     notifyScreenshotWhenSettled();
   }
 
   async function applyBackendSession(initial, connection) {
     clearScanData();
-    state.staged.clear();
-    state.stagingConfirming = false;
-    updateStagingButton();
+    cleanup.resetForSession();
     state.mode = connection?.mode === 'remote' ? 'remote' : 'local';
+    state.platform = initial.platform || connection?.platform || '';
     state.connection = connection || { mode: 'local' };
     state.directory = initial.directory || '';
     state.home = initial.home || '';
@@ -1702,7 +1296,7 @@
     $('#largest-container').classList.toggle('hidden', tab !== 'largest');
     $('#tree-filter-input').placeholder = tab === 'largest' ? 'Filter largest files…' : 'Filter folders & files…';
     if (tab === 'largest') views.renderLargest();
-    else views.renderDirectoryRows();
+    else views.renderDirectoryRows({ anchorScroll: true, preserveOrder: true });
     views.updateSelectionDetail();
     updateSelectionStatusBar();
   }
@@ -1715,8 +1309,7 @@
     }
     state.settings.logical = next;
     persistSettings();
-    updateStagingButton();
-    if (!$('#staging-modal').classList.contains('hidden')) renderStagingModal();
+    cleanup.onMetricChanged();
     views.sortExtensions();
     treemap.scheduleBuild(true);
     scheduleUiUpdate(true);
@@ -1730,7 +1323,7 @@
       for (const childId of node.children) visit(childId, depth + 1);
     };
     visit(id, 0);
-    views.renderDirectoryRows();
+    views.renderDirectoryRows({ anchorScroll: true, preserveOrder: true, pinKey: `dir:${id}` });
   }
 
   function collapseAllToRoot() {
@@ -1798,9 +1391,9 @@
         { label: 'Reveal selection in file manager', icon: 'folder-search', disabled: isRemote() || selectedItems.length !== 1, action: revealSelected },
         { label: 'Open selected item', icon: 'external-link', disabled: isRemote() || selectedItems.length !== 1, action: openSelected },
         { divider: true },
-        buildStageMenuItem(selectedItems),
-        { label: state.staged.size ? `Open deletion staging queue (${state.staged.size})…` : 'Open deletion staging queue…', icon: 'list-checks', shortcut: 'Ctrl+Shift+D', action: openStagingModal },
-        { label: removable.length > 1 ? `Delete ${removable.length} items permanently…` : 'Delete selected permanently…', icon: 'trash-2', danger: true, shortcut: 'Del', disabled: state.scanning || !removable.length, action: () => promptDeleteItems(selectedItems) },
+        cleanup.buildStageMenuItem(selectedItems),
+        { label: state.staged.size ? `Open deletion staging queue (${state.staged.size})…` : 'Open deletion staging queue…', icon: 'list-checks', shortcut: 'Ctrl+Shift+D', action: () => cleanup.openStagingModal() },
+        { label: removable.length > 1 ? `Delete ${removable.length} items permanently…` : 'Delete selected permanently…', icon: 'trash-2', danger: true, shortcut: 'Del', disabled: state.scanning || !removable.length, action: () => cleanup.promptDeleteItems(selectedItems) },
         { divider: true },
         { label: 'Clear extension filter', icon: 'eraser', disabled: !(state.highlightExtension || state.pendingExtension), action: clearHighlight }
       ],
@@ -1808,11 +1401,14 @@
         { label: 'All files & folders', icon: 'folder-tree', checked: state.currentTab === 'all', action: () => switchTab('all') },
         { label: 'Largest files', icon: 'list-ordered', checked: state.currentTab === 'largest', action: () => switchTab('largest') },
         { divider: true },
+        { label: 'Show Extensions pane', checked: state.panes.extensions, action: () => setPaneVisible('extensions', !state.panes.extensions) },
+        { label: 'Show Treemap pane', checked: state.panes.treemap, action: () => setPaneVisible('treemap', !state.panes.treemap) },
+        { divider: true },
         { label: 'Expand root folders', icon: 'layers', disabled: state.rootId === null, action: () => state.rootId !== null && expandSubtree(state.rootId, 1) },
         { label: 'Collapse tree to root', icon: 'minimize-2', disabled: state.rootId === null, action: collapseAllToRoot },
         { divider: true },
         { label: 'Zoom to selected directory', icon: 'zoom-in', disabled: !canZoomInSelection(), action: () => selectDirectory(state.selectedId) },
-        { label: 'Zoom out', icon: 'zoom-out', shortcut: 'Esc', disabled: !state.canZoomOut, action: () => state.treebox?.zoomOut() }
+        { label: 'Zoom out', icon: 'zoom-out', shortcut: 'Esc', disabled: !canZoomOutTreemap(), action: () => state.treebox?.zoomOut() }
       ],
       tools: [
         { label: 'Use allocated file size', icon: 'database', checked: !state.settings.logical, action: () => setLogicalMetric(false) },
@@ -1916,25 +1512,67 @@
   function closeShortcutsModal() { $('#shortcuts-modal').classList.add('hidden'); }
 
   function applySavedLayout() {
-    const layout = F.loadStorage(STORAGE_LAYOUT_KEY, null);
-    if (!layout) return;
+    const layout = state.layout || {};
     if (Number.isFinite(layout.upperRatio) && layout.upperRatio >= 0.22 && layout.upperRatio <= 0.78) {
       $('#upper-panes').style.flexBasis = `${(layout.upperRatio * 100).toFixed(2)}%`;
+    } else {
+      $('#upper-panes').style.flexBasis = '';
     }
     if (Number.isFinite(layout.extWidth) && layout.extWidth >= 280 && layout.extWidth <= 700) {
       $('.extension-panel').style.flexBasis = `${Math.round(layout.extWidth)}px`;
+    } else {
+      $('.extension-panel').style.flexBasis = '';
+    }
+  }
+
+  function applyPaneVisibility({ rebuildTreemap = false } = {}) {
+    const showExt = Boolean(state.panes.extensions);
+    const showTreemap = Boolean(state.panes.treemap);
+    $('.extension-panel').classList.toggle('hidden', !showExt);
+    $('#v-splitter').classList.toggle('hidden', !showExt);
+    $('.treemap-panel').classList.toggle('hidden', !showTreemap);
+    $('#h-splitter').classList.toggle('hidden', !showTreemap);
+    $('#upper-panes').classList.toggle('treemap-hidden', !showTreemap);
+    if (!showTreemap && state.treebox) {
+      state.treebox.destroy();
+      state.treebox = null;
+      state.canZoomOut = false;
+      treemap.hideTooltip();
+    }
+    requestAnimationFrame(() => {
+      views.renderDirectoryRows({ anchorScroll: true, preserveOrder: true });
+      if (showExt) {
+        views.renderExtensions({ anchorScroll: true });
+        views.updateSelectionDetail();
+      }
+      if (showTreemap) {
+        if (rebuildTreemap || (!state.treebox && state.rootId !== null)) treemap.scheduleBuild(true);
+        else state.treebox?.resize();
+      }
+      updateToolbarControls();
+    });
+  }
+
+  function setPaneVisible(name, visible) {
+    if (name !== 'extensions' && name !== 'treemap') return;
+    const next = Boolean(visible);
+    if (state.panes[name] === next) return;
+    state.panes[name] = next;
+    persistPanes();
+    applyPaneVisibility({ rebuildTreemap: name === 'treemap' && next });
+    if (!next) {
+      const label = name === 'extensions' ? 'Extensions' : 'Treemap';
+      showToast(`${label} pane hidden — re-open anytime in View menu`, 2600);
     }
   }
 
   function resetSplitLayout() {
-    $('#upper-panes').style.flexBasis = '';
-    $('.extension-panel').style.flexBasis = '';
-    F.saveStorage(STORAGE_LAYOUT_KEY, {});
-    requestAnimationFrame(() => {
-      state.treebox?.resize();
-      views.renderDirectoryRows();
-      views.renderExtensions();
-    });
+    state.layout = {};
+    state.panes = { ...DEFAULT_PANES };
+    persistLayout();
+    persistPanes();
+    applySavedLayout();
+    applyPaneVisibility({ rebuildTreemap: true });
     showToast('Panel layout reset', 1600);
   }
 
@@ -1955,8 +1593,8 @@
         const available = Math.max(1, rect.height - 14);
         const clamped = Math.max(190, Math.min(available - 210, e.clientY - rect.top - 7));
         upperPanes.style.flexBasis = `${((clamped / available) * 100).toFixed(2)}%`;
-        views.renderDirectoryRows();
-        views.renderExtensions();
+        views.renderDirectoryRows({ virtualizeOnly: true });
+        views.renderExtensions({ virtualizeOnly: true });
         state.treebox?.resize();
       };
       const onUp = () => {
@@ -1966,7 +1604,8 @@
         hSplitter.removeEventListener('pointerup', onUp);
         hSplitter.removeEventListener('pointercancel', onUp);
         const ratio = upperPanes.getBoundingClientRect().height / Math.max(1, workspace.getBoundingClientRect().height - 14);
-        F.saveStorage(STORAGE_LAYOUT_KEY, { ...F.loadStorage(STORAGE_LAYOUT_KEY, {}), upperRatio: ratio });
+        state.layout = { ...state.layout, upperRatio: ratio };
+        persistLayout();
         state.treebox?.resize();
       };
       hSplitter.addEventListener('pointermove', onMove);
@@ -1984,8 +1623,8 @@
       const onMove = (e) => {
         const clamped = Math.max(280, Math.min(rect.width - 370, rect.right - e.clientX - 4));
         extPanel.style.flexBasis = `${Math.round(clamped)}px`;
-        views.renderDirectoryRows();
-        views.renderExtensions();
+        views.renderDirectoryRows({ virtualizeOnly: true });
+        views.renderExtensions({ virtualizeOnly: true });
       };
       const onUp = () => {
         vSplitter.classList.remove('dragging');
@@ -1993,7 +1632,8 @@
         vSplitter.removeEventListener('pointermove', onMove);
         vSplitter.removeEventListener('pointerup', onUp);
         vSplitter.removeEventListener('pointercancel', onUp);
-        F.saveStorage(STORAGE_LAYOUT_KEY, { ...F.loadStorage(STORAGE_LAYOUT_KEY, {}), extWidth: extPanel.getBoundingClientRect().width });
+        state.layout = { ...state.layout, extWidth: extPanel.getBoundingClientRect().width };
+        persistLayout();
       };
       vSplitter.addEventListener('pointermove', onMove);
       vSplitter.addEventListener('pointerup', onUp);
@@ -2025,6 +1665,8 @@
     $('#metric-logical').addEventListener('click', () => setLogicalMetric(true));
     $('#all-files-tab').addEventListener('click', () => switchTab('all'));
     $('#largest-files-tab').addEventListener('click', () => switchTab('largest'));
+    $('#close-extensions-btn').addEventListener('click', () => setPaneVisible('extensions', false));
+    $('#close-treemap-btn').addEventListener('click', () => setPaneVisible('treemap', false));
     $('#zoom-out-button').addEventListener('click', () => state.treebox?.zoomOut());
     $('#zoom-in-button').addEventListener('click', () => selectDirectory(state.selectedId));
     $('#clear-selection').addEventListener('click', clearHighlight);
@@ -2032,65 +1674,6 @@
     $('#shortcuts-button').addEventListener('click', openShortcutsModal);
     $('#shortcuts-close').addEventListener('click', closeShortcutsModal);
     $('#shortcuts-modal').addEventListener('click', (e) => { if (e.target === $('#shortcuts-modal')) closeShortcutsModal(); });
-
-    // Permanent delete modal
-    $('#delete-modal-close').addEventListener('click', closeDeleteModal);
-    $('#delete-cancel-btn').addEventListener('click', closeDeleteModal);
-    $('#delete-confirm-btn').addEventListener('click', confirmDelete);
-    $('#delete-modal').addEventListener('click', (e) => { if (e.target === $('#delete-modal')) closeDeleteModal(); });
-
-    // Deletion staging queue modal
-    $('#staging-button').addEventListener('click', openStagingModal);
-    $('#staging-modal-close').addEventListener('click', closeStagingModal);
-    $('#staging-close-btn').addEventListener('click', closeStagingModal);
-    $('#staging-modal').addEventListener('click', (e) => { if (e.target === $('#staging-modal')) closeStagingModal(); });
-    $('#staging-filter-input').addEventListener('input', (e) => {
-      state.stagingQuery = e.target.value;
-      $('#staging-filter-clear').classList.toggle('hidden', !state.stagingQuery);
-      renderStagingModal();
-    });
-    $('#staging-filter-input').addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && state.stagingQuery) {
-        e.preventDefault();
-        state.stagingQuery = '';
-        e.target.value = '';
-        $('#staging-filter-clear').classList.add('hidden');
-        renderStagingModal();
-      }
-      e.stopPropagation();
-    });
-    $('#staging-filter-clear').addEventListener('click', () => {
-      state.stagingQuery = '';
-      $('#staging-filter-input').value = '';
-      $('#staging-filter-clear').classList.add('hidden');
-      renderStagingModal();
-      $('#staging-filter-input').focus();
-    });
-    $('#staging-sort-btn').addEventListener('click', () => {
-      state.stagingSort = state.stagingSort === 'size' ? 'name' : 'size';
-      renderStagingModal();
-    });
-    $('#staging-clear-btn').addEventListener('click', clearStaging);
-    $('#staging-list').addEventListener('click', (e) => {
-      const removeBtn = e.target.closest('[data-staging-remove]');
-      if (removeBtn) {
-        unstagePaths([removeBtn.dataset.stagingRemove], true);
-        return;
-      }
-      const locateBtn = e.target.closest('[data-staging-locate]');
-      if (locateBtn) locateStagedItem(locateBtn.dataset.stagingLocate);
-    });
-    $('#staging-delete-trigger-btn').addEventListener('click', () => {
-      if (!state.staged.size || state.scanning || state.stagingDeleting) return;
-      state.stagingConfirming = true;
-      renderStagingModal();
-      $('#staging-confirm-back-btn').focus();
-    });
-    $('#staging-confirm-back-btn').addEventListener('click', () => {
-      state.stagingConfirming = false;
-      renderStagingModal();
-    });
-    $('#staging-confirm-delete-btn').addEventListener('click', executeStagedDelete);
 
     // Inline quick filters
     $('#tree-filter-input').addEventListener('input', (e) => {
@@ -2153,37 +1736,55 @@
       const action = btn.dataset.detailAction;
       if (action === 'reveal') revealSelected();
       else if (action === 'copy') copySelectedPaths();
-      else if (action === 'stage') toggleStageSelection(getSelectedItems());
-      else if (action === 'delete') promptDeleteItems(getSelectedItems());
+      else if (action === 'stage') cleanup.toggleStageSelection(getSelectedItems());
+      else if (action === 'delete') cleanup.promptDeleteItems(getSelectedItems());
       else if (action === 'largest') switchTab('largest');
+      else if (action === 'retry-access' && state.selectedId !== null) cleanup.openAccessModal(state.selectedId);
     });
     $('#breadcrumb').addEventListener('click', (e) => {
       const btn = e.target.closest('[data-breadcrumb]');
       if (btn) selectDirectory(Number(btn.dataset.breadcrumb));
     });
 
+    const toggleDirectoryExpanded = (id, { refocus = true } = {}) => {
+      touchDirInteraction(1200);
+      if (state.expanded.has(id)) state.expanded.delete(id);
+      else state.expanded.add(id);
+      views.renderDirectoryRows({ anchorScroll: true, preserveOrder: true, pinKey: `dir:${id}` });
+      if (refocus) focusTree();
+    };
+
     // Directory & File rows (All Files tab)
     $('#directory-rows').addEventListener('click', (e) => {
+      const retryBtn = e.target.closest('[data-retry-access]');
+      if (retryBtn) {
+        e.stopPropagation();
+        const id = Number(retryBtn.dataset.retryAccess);
+        selectDirectory(id, { zoom: false, preserveOrder: true, revealMode: 'nearest' });
+        cleanup.openAccessModal(id);
+        return;
+      }
       const toggle = e.target.closest('[data-toggle]');
       if (toggle) {
         e.stopPropagation();
-        const id = Number(toggle.dataset.toggle);
-        if (state.expanded.has(id)) state.expanded.delete(id); else state.expanded.add(id);
-        views.renderDirectoryRows();
+        toggleDirectoryExpanded(Number(toggle.dataset.toggle));
         return;
       }
       const row = e.target.closest('.directory-row');
       const entry = findRowEntry(row);
-      if (entry) selectDirectoryRowEntry(entry, e);
+      if (entry) {
+        touchDirInteraction(1200);
+        selectDirectoryRowEntry(entry, e);
+        focusTree();
+      }
     });
     $('#directory-rows').addEventListener('dblclick', (e) => {
+      if (e.target.closest('[data-retry-access], [data-toggle]')) return;
       const row = e.target.closest('.directory-row');
       const entry = findRowEntry(row);
       if (!entry) return;
       if (entry.kind === 'dir') {
-        const id = entry.id;
-        if (state.expanded.has(id)) state.expanded.delete(id); else state.expanded.add(id);
-        views.renderDirectoryRows();
+        toggleDirectoryExpanded(entry.id);
       } else if (entry.kind === 'file') {
         if (isRemote()) copyPath(entry.path, 'Remote path');
         else window.diskScope.open(entry.path).then((err) => { if (err) showToast(err); });
@@ -2219,14 +1820,14 @@
         menuItems.push(
           { label: `Copy ${selectedItems.length} paths`, icon: 'copy', shortcut: 'Ctrl+C', action: copySelectedPaths },
           { divider: true },
-          buildStageMenuItem(selectedItems),
+          cleanup.buildStageMenuItem(selectedItems),
           {
             label: `Delete ${removable.length} item${removable.length === 1 ? '' : 's'} permanently…`,
             icon: 'trash-2',
             danger: true,
             shortcut: 'Del',
             disabled: state.scanning || !removable.length,
-            action: () => promptDeleteItems(selectedItems)
+            action: () => cleanup.promptDeleteItems(selectedItems)
           }
         );
         showContextMenu(e.clientX, e.clientY, menuItems);
@@ -2244,8 +1845,8 @@
           { divider: true },
           { label: 'Copy full path', icon: 'copy', shortcut: 'Ctrl+C', action: () => copyPath(file.path) },
           { divider: true },
-          buildStageMenuItem([fileItem], 'file'),
-          { label: 'Delete file permanently…', icon: 'trash-2', danger: true, shortcut: 'Del', disabled: state.scanning, action: () => promptDeleteItems([fileItem]) }
+          cleanup.buildStageMenuItem([fileItem], 'file'),
+          { label: 'Delete file permanently…', icon: 'trash-2', danger: true, shortcut: 'Del', disabled: state.scanning, action: () => cleanup.promptDeleteItems([fileItem]) }
         ]);
         return;
       }
@@ -2258,6 +1859,7 @@
       const dirItem = itemFromDirEntry(entry);
       const menuItems = [
         { heading: node.name },
+        ...(node.error ? [{ label: 'Retry access…', icon: 'shield-alert', action: () => cleanup.openAccessModal(id) }] : []),
         { label: 'Zoom into treemap', icon: 'zoom-in', disabled: !(item?.children?.length), action: () => selectDirectory(id) },
         { label: 'Refresh folder', icon: 'refresh-cw', disabled: state.scanning, action: () => refreshSubtree(id) },
         { label: 'Scan folder as root', icon: 'scan-search', disabled: node.id === state.rootId, action: () => startScan(node.path) }
@@ -2265,7 +1867,7 @@
       if (!state.treeQuery.trim()) {
         menuItems.push(
           { divider: true },
-          { label: expanded ? 'Collapse folder' : 'Expand folder', icon: expanded ? 'minimize-2' : 'maximize-2', disabled: !expandable, action: () => { if (expanded) state.expanded.delete(id); else state.expanded.add(id); views.renderDirectoryRows(); } },
+          { label: expanded ? 'Collapse folder' : 'Expand folder', icon: expanded ? 'minimize-2' : 'maximize-2', disabled: !expandable, action: () => toggleDirectoryExpanded(id) },
           { label: 'Expand subtree', icon: 'layers', disabled: !expandable, action: () => expandSubtree(id, 3) }
         );
       }
@@ -2275,8 +1877,8 @@
         { label: 'Open folder', icon: 'external-link', disabled: isRemote(), action: () => window.diskScope.open(node.path).then((err) => { if (err) showToast(err); }) },
         { label: 'Copy full path', icon: 'copy', shortcut: 'Ctrl+C', action: () => copyPath(node.path) },
         { divider: true },
-        buildStageMenuItem([dirItem], 'folder'),
-        { label: 'Delete folder permanently…', icon: 'trash-2', danger: true, shortcut: 'Del', disabled: state.scanning || node.id === state.rootId, action: () => promptDeleteItems([dirItem]) }
+        cleanup.buildStageMenuItem([dirItem], 'folder'),
+        { label: 'Delete folder permanently…', icon: 'trash-2', danger: true, shortcut: 'Del', disabled: state.scanning || node.id === state.rootId, action: () => cleanup.promptDeleteItems([dirItem]) }
       );
       showContextMenu(e.clientX, e.clientY, menuItems);
     });
@@ -2302,7 +1904,8 @@
     $('#directory-scroll').addEventListener('pointerleave', () => { state.hoveredDirKey = null; });
     $('#directory-scroll').addEventListener('scroll', (e) => {
       $('#directory-header').scrollLeft = e.target.scrollLeft;
-      views.renderDirectoryRows();
+      if (!views.isProgrammaticDirScroll()) touchDirInteraction(1200);
+      views.renderDirectoryRows({ virtualizeOnly: true });
     }, { passive: true });
 
     // Extension table
@@ -2366,7 +1969,7 @@
         { label: `Show largest ${F.displayExtension(ext)} files`, icon: 'list-ordered', action: () => { if (!active) selectExtension(ext, false); switchTab('largest'); } }
       ]);
     });
-    $('#extension-scroll').addEventListener('scroll', () => views.renderExtensions(), { passive: true });
+    $('#extension-scroll').addEventListener('scroll', () => views.renderExtensions({ virtualizeOnly: true }), { passive: true });
 
     // Largest files table (supports multi-select + permanent delete)
     $('#largest-rows').addEventListener('click', (e) => {
@@ -2396,8 +1999,8 @@
           { heading: `${selectedItems.length} files selected (${F.formatBytes(totalSize)})` },
           { label: `Copy ${selectedItems.length} paths`, icon: 'copy', shortcut: 'Ctrl+C', action: copySelectedPaths },
           { divider: true },
-          buildStageMenuItem(selectedItems),
-          { label: `Delete ${selectedItems.length} files permanently…`, icon: 'trash-2', danger: true, shortcut: 'Del', disabled: state.scanning, action: () => promptDeleteItems(selectedItems) }
+          cleanup.buildStageMenuItem(selectedItems),
+          { label: `Delete ${selectedItems.length} files permanently…`, icon: 'trash-2', danger: true, shortcut: 'Del', disabled: state.scanning, action: () => cleanup.promptDeleteItems(selectedItems) }
         ]);
         return;
       }
@@ -2413,8 +2016,8 @@
         { divider: true },
         { label: 'Copy full path', icon: 'copy', shortcut: 'Ctrl+C', action: () => copyPath(filePath) },
         { divider: true },
-        buildStageMenuItem(selectedItems, 'file'),
-        { label: 'Delete file permanently…', icon: 'trash-2', danger: true, shortcut: 'Del', disabled: state.scanning, action: () => promptDeleteItems(selectedItems) }
+        cleanup.buildStageMenuItem(selectedItems, 'file'),
+        { label: 'Delete file permanently…', icon: 'trash-2', danger: true, shortcut: 'Del', disabled: state.scanning, action: () => cleanup.promptDeleteItems(selectedItems) }
       ]);
     });
     $('#largest-scroll').addEventListener('scroll', (e) => {
@@ -2428,8 +2031,10 @@
       const key = btn.dataset.sort;
       if (state.sortKey === key) state.sortAscending = !state.sortAscending;
       else { state.sortKey = key; state.sortAscending = key === 'name'; }
+      persistSort();
       views.invalidateLiveOrder('directory');
-      views.renderDirectoryRows();
+      views.renderDirectoryRows({ anchorScroll: true });
+      focusTree();
     });
     $('#largest-header').addEventListener('click', (e) => {
       const btn = e.target.closest('[data-largest-sort]');
@@ -2437,6 +2042,7 @@
       const key = btn.dataset.largestSort;
       if (state.largestSortKey === key) state.largestSortAscending = !state.largestSortAscending;
       else { state.largestSortKey = key; state.largestSortAscending = key === 'name' || key === 'folder' || key === 'extension'; }
+      persistSort();
       views.renderLargest();
     });
     $('#extension-header').addEventListener('click', (e) => {
@@ -2445,6 +2051,7 @@
       const key = btn.dataset.extSort;
       if (state.extSortKey === key) state.extSortAscending = !state.extSortAscending;
       else { state.extSortKey = key; state.extSortAscending = key === 'extension'; }
+      persistSort();
       views.invalidateLiveOrder('extension');
       views.sortExtensions(true);
       views.renderExtensions();
@@ -2468,42 +2075,141 @@
       if (!e.target.closest('#connection-popover') && !e.target.closest('#connect-button')) closeConnectionPopover();
     });
 
+    function isAnyModalOpen() {
+      return !$('#staging-modal').classList.contains('hidden')
+        || !$('#delete-modal').classList.contains('hidden')
+        || !$('#access-modal').classList.contains('hidden')
+        || !$('#connect-modal').classList.contains('hidden')
+        || !$('#remote-browse-modal').classList.contains('hidden')
+        || !$('#shortcuts-modal').classList.contains('hidden');
+    }
+
+    function isAnyMenuOrPopoverOpen() {
+      return !$('#menu-popover').classList.contains('hidden')
+        || !$('#connection-popover').classList.contains('hidden')
+        || !$('#context-menu').classList.contains('hidden')
+        || !$('#roots-popover').classList.contains('hidden');
+    }
+
+    function isTextInputTarget(target) {
+      return Boolean(target?.closest?.('input, textarea, select, [contenteditable="true"]'));
+    }
+
+    function handleArrowNavigation(e) {
+      if (e.altKey || e.ctrlKey || e.metaKey) return false;
+      if (!['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight'].includes(e.key)) return false;
+      if (isAnyModalOpen() || isAnyMenuOrPopoverOpen() || isTextInputTarget(e.target)) return false;
+
+      if (state.currentTab === 'largest') {
+        if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return false;
+        e.preventDefault();
+        e.stopPropagation();
+        const idx = state.visibleLargestFiles.findIndex((f) => f.path === state.selectedLargestPath);
+        const nextIdx = idx < 0
+          ? 0
+          : Math.max(0, Math.min(state.visibleLargestFiles.length - 1, idx + (e.key === 'ArrowDown' ? 1 : -1)));
+        const next = state.visibleLargestFiles[nextIdx];
+        if (next) {
+          selectLargestRowPath(next.path, { shiftKey: e.shiftKey });
+          $('#largest-rows')?.children[nextIdx]?.scrollIntoView({ block: 'nearest' });
+        }
+        return true;
+      }
+
+      if (!state.visibleRows.length) return false;
+      e.preventDefault();
+      e.stopPropagation();
+      touchDirInteraction(1400);
+      focusTree();
+
+      let idx = state.visibleRows.findIndex((row) => row.key === state.selectedKey);
+      if (idx < 0 && state.selectedId !== null) {
+        idx = state.visibleRows.findIndex((row) => row.kind === 'dir' && row.id === state.selectedId);
+      }
+
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        state.pendingSelectFirstChildOf = null;
+        const nextIdx = idx < 0
+          ? 0
+          : Math.max(0, Math.min(state.visibleRows.length - 1, idx + (e.key === 'ArrowDown' ? 1 : -1)));
+        const next = state.visibleRows[nextIdx];
+        if (next) {
+          selectDirectoryRowEntry(next, { shiftKey: e.shiftKey, zoom: false, revealMode: 'nearest' });
+          views.revealSelectionInTree('nearest');
+        }
+        return true;
+      }
+
+      if (idx < 0) {
+        selectDirectoryRowEntry(state.visibleRows[0], { zoom: false, revealMode: 'nearest' });
+        views.revealSelectionInTree('nearest');
+        return true;
+      }
+
+      const current = state.visibleRows[idx];
+      if (e.key === 'ArrowRight') {
+        if (current.kind !== 'dir') return true;
+        const node = current.node;
+        const hasChildren = views.hasExpandableContent(node);
+        if (!state.expanded.has(current.id) && (hasChildren || !node.complete)) {
+          state.expanded.add(current.id);
+          views.renderDirectoryRows({ anchorScroll: true, preserveOrder: true, pinKey: current.key });
+        }
+        if (!selectFirstDirectChildOf(current.id)) {
+          if (views.hasOwnVisibleFiles(node) && !state.dirFiles.has(current.id)) {
+            state.pendingSelectFirstChildOf = current.id;
+            views.ensureFilesLoaded(current.id);
+          }
+        }
+        return true;
+      }
+
+      if (e.key === 'ArrowLeft') {
+        state.pendingSelectFirstChildOf = null;
+        const parentId = current.kind === 'dir' ? current.node.parentId : current.parentId;
+        if (parentId !== null && state.nodes.has(parentId)) {
+          selectDirectory(parentId, { zoom: false, preserveOrder: true, revealMode: 'nearest' });
+        }
+        return true;
+      }
+
+      return false;
+    }
+
+    // Capture-phase arrow navigation ensures Up/Down/Left/Right ALWAYS navigate the
+    // active tree/file list — even after clicking toolbar buttons, headers, toggles,
+    // or the treemap canvas (only yielding to text inputs, modals, and open menus).
+    document.addEventListener('keydown', (e) => {
+      handleArrowNavigation(e);
+    }, true);
+
     // Global keyboard shortcuts
     document.addEventListener('keydown', (e) => {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'c') { e.preventDefault(); remote.openConnectModal(); return; }
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'd') { e.preventDefault(); openStagingModal(); return; }
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'd') { e.preventDefault(); cleanup.openStagingModal(); return; }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'd') {
+        if (!isAnyModalOpen() && !isTextInputTarget(e.target)) {
+          const items = getSelectedItems();
+          if (items.length) {
+            e.preventDefault();
+            cleanup.toggleStageSelection(items);
+            return;
+          }
+        }
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') { e.preventDefault(); chooseDirectory(); return; }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') { e.preventDefault(); $('#tree-filter-input').focus(); $('#tree-filter-input').select(); return; }
       if (e.key === 'F5') { e.preventDefault(); startScan(); return; }
       if (e.ctrlKey && e.key === '.') { e.preventDefault(); cancelScan(); return; }
       if (e.altKey && e.key === 'ArrowUp') { e.preventDefault(); parentDirectory(); return; }
       if (e.key === 'Escape') {
-        if (!$('#staging-modal').classList.contains('hidden')) {
-          if (state.stagingConfirming && !state.stagingDeleting) {
-            state.stagingConfirming = false;
-            renderStagingModal();
-          } else {
-            closeStagingModal();
-          }
-          e.preventDefault();
-          return;
-        }
-        if (!$('#delete-modal').classList.contains('hidden')) { closeDeleteModal(); e.preventDefault(); return; }
+        if (cleanup.handleEscape()) { e.preventDefault(); return; }
         if (!$('#connect-modal').classList.contains('hidden')) { remote.closeConnectModal(); e.preventDefault(); return; }
         if (!$('#remote-browse-modal').classList.contains('hidden')) { remote.closeBrowseModal(); e.preventDefault(); return; }
         if (!$('#shortcuts-modal').classList.contains('hidden')) { closeShortcutsModal(); e.preventDefault(); return; }
-        const anyPopoverOpen = !$('#menu-popover').classList.contains('hidden')
-          || !$('#connection-popover').classList.contains('hidden')
-          || !$('#context-menu').classList.contains('hidden')
-          || !$('#roots-popover').classList.contains('hidden');
-        if (anyPopoverOpen) { closeAllPopovers(); e.preventDefault(); return; }
+        if (isAnyMenuOrPopoverOpen()) { closeAllPopovers(); e.preventDefault(); return; }
       }
-      const anyModalOpen = !$('#staging-modal').classList.contains('hidden')
-        || !$('#delete-modal').classList.contains('hidden')
-        || !$('#connect-modal').classList.contains('hidden')
-        || !$('#remote-browse-modal').classList.contains('hidden')
-        || !$('#shortcuts-modal').classList.contains('hidden');
-      if (anyModalOpen) return;
+      if (isAnyModalOpen()) return;
       if (e.target.closest('canvas, input, button, select, textarea')) return;
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
@@ -2518,7 +2224,7 @@
         const removable = getRemovableTargets();
         if (removable.length) {
           e.preventDefault();
-          promptDeleteItems(getSelectedItems());
+          cleanup.promptDeleteItems(getSelectedItems());
           return;
         }
       }
@@ -2526,16 +2232,7 @@
       if (e.key === 'Escape' || e.key === 'Backspace') { state.treebox?.zoomOut(); return; }
 
       if (state.currentTab === 'largest') {
-        const idx = state.visibleLargestFiles.findIndex((f) => f.path === state.selectedLargestPath);
-        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-          e.preventDefault();
-          const nextIdx = idx < 0 ? 0 : idx + (e.key === 'ArrowDown' ? 1 : -1);
-          const next = state.visibleLargestFiles[nextIdx];
-          if (next) {
-            selectLargestRowPath(next.path, { shiftKey: e.shiftKey });
-            $('#largest-rows')?.children[nextIdx]?.scrollIntoView({ block: 'nearest' });
-          }
-        } else if (e.key === 'Enter' && state.selectedLargestPath) {
+        if (e.key === 'Enter' && state.selectedLargestPath) {
           e.preventDefault();
           if (isRemote()) copyPath(state.selectedLargestPath, 'Remote path');
           else window.diskScope.open(state.selectedLargestPath).then((err) => { if (err) showToast(err); });
@@ -2544,45 +2241,16 @@
       }
 
       const idx = state.visibleRows.findIndex((row) => row.key === state.selectedKey);
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        e.preventDefault();
-        touchDirInteraction(1200);
-        const nextIdx = idx < 0 ? 0 : idx + (e.key === 'ArrowDown' ? 1 : -1);
-        const next = state.visibleRows[nextIdx];
-        if (next) selectDirectoryRowEntry(next, { shiftKey: e.shiftKey, zoom: false });
-        views.revealSelectionInTree();
-      } else if (e.key === 'ArrowRight' && idx >= 0) {
-        e.preventDefault();
+      if (e.key === ' ' && idx >= 0) {
         const current = state.visibleRows[idx];
         if (current.kind === 'dir') {
-          if (!state.expanded.has(current.id)) {
-            state.expanded.add(current.id);
-            views.renderDirectoryRows();
-          } else if (state.visibleRows[idx + 1] && (
-            (state.visibleRows[idx + 1].kind === 'dir' && state.visibleRows[idx + 1].node.parentId === current.id)
-            || (state.visibleRows[idx + 1].kind === 'file' && state.visibleRows[idx + 1].parentId === current.id)
-          )) {
-            selectDirectoryRowEntry(state.visibleRows[idx + 1], { zoom: false });
-            views.revealSelectionInTree();
-          }
-        }
-      } else if (e.key === 'ArrowLeft' && idx >= 0) {
-        e.preventDefault();
-        const current = state.visibleRows[idx];
-        if (current.kind === 'dir') {
-          if (state.expanded.has(current.id)) {
-            state.expanded.delete(current.id);
-            views.renderDirectoryRows();
-          } else if (current.node.parentId !== null) {
-            selectDirectory(current.node.parentId, { zoom: false });
-          }
-        } else if (current.parentId !== null) {
-          selectDirectory(current.parentId, { zoom: false });
+          e.preventDefault();
+          toggleDirectoryExpanded(current.id, { refocus: false });
         }
       } else if (e.key === 'Enter' && idx >= 0) {
         e.preventDefault();
         const current = state.visibleRows[idx];
-        if (current.kind === 'dir') selectDirectory(current.id);
+        if (current.kind === 'dir') selectDirectory(current.id, { preserveOrder: true, revealMode: 'nearest' });
         else if (current.kind === 'file') {
           if (isRemote()) copyPath(current.path, 'Remote path');
           else window.diskScope.open(current.path).then((err) => { if (err) showToast(err); });
@@ -2591,12 +2259,13 @@
     });
 
     window.addEventListener('resize', () => {
-      views.renderDirectoryRows();
-      views.renderExtensions();
+      views.renderDirectoryRows({ anchorScroll: true, preserveOrder: true });
+      views.renderExtensions({ anchorScroll: true });
     });
 
     treemap.bindEvents();
     remote.bindEvents();
+    cleanup.bindEvents();
     bindSplitters();
   }
 
@@ -2608,15 +2277,42 @@
   }
 
   async function initialize() {
-    const savedSettings = F.loadStorage(STORAGE_SETTINGS_KEY, null);
+    let prefs = {};
+    try {
+      const loaded = await window.diskScope.loadPreferences?.();
+      if (loaded && typeof loaded === 'object') prefs = loaded;
+    } catch {}
+
+    const savedSettings = prefs.settings ?? F.loadStorage(STORAGE_SETTINGS_KEY, null);
     if (savedSettings && typeof savedSettings === 'object') {
       state.settings = { logical: Boolean(savedSettings.logical) };
     }
-    const savedRecents = F.loadStorage(STORAGE_RECENTS_KEY, []);
+    const savedRecents = prefs.recents ?? F.loadStorage(STORAGE_RECENTS_KEY, []);
     if (Array.isArray(savedRecents)) state.recents = savedRecents.filter((e) => typeof e === 'string').slice(0, 6);
 
+    const savedLayout = prefs.layout ?? F.loadStorage(STORAGE_LAYOUT_KEY, {});
+    if (savedLayout && typeof savedLayout === 'object') state.layout = { ...savedLayout };
+
+    const savedPanes = prefs.panes ?? F.loadStorage(STORAGE_PANES_KEY, null);
+    if (savedPanes && typeof savedPanes === 'object') {
+      state.panes = {
+        extensions: savedPanes.extensions !== false,
+        treemap: savedPanes.treemap !== false
+      };
+    }
+
+    if (prefs.sort && typeof prefs.sort === 'object') {
+      if (typeof prefs.sort.dirKey === 'string') state.sortKey = prefs.sort.dirKey;
+      if (typeof prefs.sort.dirAsc === 'boolean') state.sortAscending = prefs.sort.dirAsc;
+      if (typeof prefs.sort.largestKey === 'string') state.largestSortKey = prefs.sort.largestKey;
+      if (typeof prefs.sort.largestAsc === 'boolean') state.largestSortAscending = prefs.sort.largestAsc;
+      if (typeof prefs.sort.extKey === 'string') state.extSortKey = prefs.sort.extKey;
+      if (typeof prefs.sort.extAsc === 'boolean') state.extSortAscending = prefs.sort.extAsc;
+    }
+
+    views.applyColumnPrefs(prefs.columns);
     applySavedLayout();
-    views.applyColumnLayouts();
+    applyPaneVisibility({ rebuildTreemap: false });
     updateToolbarControls();
     // Convert static HTML <i data-lucide> icons once on startup; dynamic DOM uses cached F.iconSvg().
     if (window.lucide) window.lucide.createIcons({ attrs: { 'aria-hidden': 'true' } });

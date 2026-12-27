@@ -5,6 +5,33 @@
 
   function createTreemapController(ctx) {
     const { $, state } = ctx;
+    let restoringZoom = false;
+    const pendingZoomTokens = [];
+
+    function consumePendingZoom(targetKey) {
+      const idx = pendingZoomTokens.findIndex((t) => !t.consumed && t.key === targetKey);
+      if (idx < 0) return false;
+      pendingZoomTokens[idx].consumed = true;
+      pendingZoomTokens.splice(idx, 1);
+      return true;
+    }
+
+    function zoomToNode(id, { animate = true } = {}) {
+      if (!state.treebox) return;
+      const isRoot = id === state.rootId;
+      const item = isRoot ? null : state.treeItems.get(id);
+      if (!isRoot && !item?.children?.length) return;
+      const token = { key: isRoot ? '__root__' : id, consumed: false };
+      pendingZoomTokens.push(token);
+      Promise.resolve(state.treebox.zoomTo(item, { animate }))
+        .catch(() => {})
+        .finally(() => {
+          if (!token.consumed) {
+            const idx = pendingZoomTokens.indexOf(token);
+            if (idx >= 0) pendingZoomTokens.splice(idx, 1);
+          }
+        });
+    }
 
     function paintItem({ ctx: canvasCtx, hovering, item, bounds }) {
       let base;
@@ -88,7 +115,19 @@
       return bestExt;
     }
 
-    function buildDirectoryItem(node, level) {
+    function buildProtectedIds() {
+      const ids = new Set();
+      for (const seed of [state.activeTreeNodeId, state.selectedId]) {
+        let cur = seed !== null && seed !== undefined ? state.nodes.get(seed) : null;
+        while (cur && !ids.has(cur.id)) {
+          ids.add(cur.id);
+          cur = cur.parentId !== null ? state.nodes.get(cur.parentId) : null;
+        }
+      }
+      return ids;
+    }
+
+    function buildDirectoryItem(node, level, protectedIds) {
       const metric = ctx.metric();
       const maxDepth = state.scanning ? 3 : 6;
       const maxChildren = state.scanning ? 60 : Infinity;
@@ -96,9 +135,18 @@
       if (level < maxDepth) {
         const descendants = ctx.visibleChildren(node).sort((a, b) => ctx.nodeSize(b) - ctx.nodeSize(a));
         const limit = Math.min(descendants.length, maxChildren);
+        const added = new Set();
         for (let i = 0; i < limit; i += 1) {
-          const item = buildDirectoryItem(descendants[i], level + 1);
+          added.add(descendants[i].id);
+          const item = buildDirectoryItem(descendants[i], level + 1, protectedIds);
           if (item) children.push(item);
+        }
+        if (protectedIds && limit < descendants.length) {
+          for (let i = limit; i < descendants.length; i += 1) {
+            if (!protectedIds.has(descendants[i].id) || added.has(descendants[i].id)) continue;
+            const item = buildDirectoryItem(descendants[i], level + 1, protectedIds);
+            if (item) children.push(item);
+          }
         }
         for (const group of node.extensions || []) {
           if (state.highlightExtension && group.extension !== state.highlightExtension) continue;
@@ -280,14 +328,16 @@
         if (payload.node && payload.node.kind === 'directory') {
           const zoomedId = payload.node.nodeId;
           state.activeTreeNodeId = zoomedId;
-          const fromTreeSelection = state.pendingZoomNodeId === zoomedId;
-          state.pendingZoomNodeId = null;
+          const fromTreeSelection = restoringZoom || consumePendingZoom(zoomedId);
           if (fromTreeSelection) renderBreadcrumb(zoomedId);
-          else ctx.selectDirectory(zoomedId, { zoom: false, keepExtension: true, updateBreadcrumb: true });
+          else ctx.selectDirectory(zoomedId, { zoom: false, keepExtension: true, updateBreadcrumb: true, revealMode: 'center' });
         } else {
-          state.pendingZoomNodeId = null;
-          state.activeTreeNodeId = state.rootId;
-          renderBreadcrumb(state.rootId);
+          const fromTreeSelection = restoringZoom || consumePendingZoom('__root__');
+          if (!restoringZoom) {
+            state.activeTreeNodeId = state.rootId;
+            renderBreadcrumb(state.rootId);
+            if (!fromTreeSelection) ctx.updateToolbarControls();
+          }
         }
         ctx.updateToolbarControls();
       } else if (type === 'open' && payload) {
@@ -319,6 +369,13 @@
 
     function buildTree() {
       state.treeBuildTimer = null;
+      if (!state.panes?.treemap) {
+        if (state.treebox) {
+          state.treebox.destroy();
+          state.treebox = null;
+        }
+        return;
+      }
       if (!state.treeDirty || state.rootId === null) return;
       if (state.scanning && (state.pointerDragging || !$('#context-menu').classList.contains('hidden'))) {
         state.treeBuildTimer = setTimeout(buildTree, 450);
@@ -329,8 +386,12 @@
       if (!root) return;
       state.treeItems = new Map();
       if (!state.highlightExtension) state.highlightTotals = null;
-      computeSubtreeExtensions();
-      const rootItem = buildDirectoryItem(root, 0);
+      // Avoid allocating per-node extension Maps across 100k+ nodes every 1.4s during live scans;
+      // tiles use node.dominantExtension while scanning, then get full multi-extension parts on completion.
+      if (state.scanning) state.subtreeExtensions = new Map();
+      else computeSubtreeExtensions();
+      const protectedIds = state.scanning ? buildProtectedIds() : null;
+      const rootItem = buildDirectoryItem(root, 0, protectedIds);
       const data = rootItem ? (rootItem.children || [rootItem]) : [];
       const oldZoom = state.activeTreeNodeId;
       if (state.treebox) {
@@ -345,7 +406,9 @@
       }
       state.hoverItem = null;
       state.canZoomOut = false;
+      pendingZoomTokens.length = 0;
       try {
+        restoringZoom = true;
         state.treebox = new window.treebox({
           pixelRatio: Math.min(window.devicePixelRatio || 1, 2),
           data,
@@ -355,11 +418,18 @@
         });
         const zoomItem = state.treeItems.get(oldZoom);
         if (zoomItem && zoomItem.children && oldZoom !== state.rootId) {
-          state.treebox.zoomTo(zoomItem, { animate: false }).catch(() => {});
+          Promise.resolve(state.treebox.zoomTo(zoomItem, { animate: false }))
+            .catch(() => {})
+            .finally(() => {
+              restoringZoom = false;
+            });
+        } else {
+          restoringZoom = false;
         }
         replayPointerHover();
         ctx.updateToolbarControls();
       } catch (error) {
+        restoringZoom = false;
         console.error(error);
         hideTooltip();
         ctx.showToast(`The treemap could not be drawn: ${error.message}`);
@@ -408,7 +478,7 @@
           state.selectedId = item.nodeId;
           ctx.selectExtension(item.extension, false);
         } else {
-          ctx.selectDirectory(item.nodeId, { zoom: false });
+          ctx.selectDirectory(item.nodeId, { zoom: false, preserveOrder: true });
         }
       });
       treemapEl.addEventListener('contextmenu', (event) => {
@@ -430,14 +500,21 @@
             { label: 'Copy folder path', icon: 'copy', action: () => ctx.copyPath(node.path) }
           ]);
         } else {
-          const stStatus = ctx.getStagingStatus(node.path);
-          const stageMenuItem = stStatus === 'direct'
-            ? { label: 'Remove folder from staging', icon: 'x', action: () => ctx.unstagePaths([node.path]) }
-            : stStatus === 'covered'
-              ? { label: 'Covered by staged parent folder', icon: 'archive-x', disabled: true }
-              : { label: 'Stage folder for deletion', icon: 'archive-x', disabled: node.id === state.rootId, action: () => ctx.stageItems([{ kind: 'dir', id: node.id, name: node.name, path: node.path, size: ctx.nodeSize(node), fullSize: node[ctx.metric()] || 0, logical: node.logical, physical: node.physical, fileCount: node.fileCount || 0 }]) };
+          const dirTarget = {
+            kind: 'dir',
+            id: node.id,
+            name: node.name,
+            path: node.path,
+            size: ctx.nodeSize(node),
+            fullSize: node[ctx.metric()] || 0,
+            logical: node.logical,
+            physical: node.physical,
+            fileCount: node.fileCount || 0,
+            isRoot: node.id === state.rootId
+          };
           ctx.showContextMenu(event.clientX, event.clientY, [
             { heading: node.name },
+            ...(node.error ? [{ label: 'Retry access…', icon: 'shield-alert', action: () => ctx.openAccessModal(node.id) }] : []),
             { label: 'Zoom in', icon: 'zoom-in', disabled: !(item.children && item.children.length), action: () => ctx.selectDirectory(node.id) },
             { label: 'Zoom out', icon: 'zoom-out', disabled: !state.canZoomOut, action: () => state.treebox?.zoomOut() },
             { label: 'Refresh folder', icon: 'refresh-cw', disabled: state.scanning, action: () => ctx.refreshSubtree(node.id) },
@@ -447,8 +524,8 @@
             { label: 'Open folder', icon: 'external-link', disabled: remote, action: () => window.diskScope.open(node.path).then((e) => { if (e) ctx.showToast(e); }) },
             { label: 'Copy full path', icon: 'copy', action: () => ctx.copyPath(node.path) },
             { divider: true },
-            stageMenuItem,
-            { label: 'Delete folder permanently…', icon: 'trash-2', danger: true, disabled: node.id === state.rootId || state.scanning, action: () => ctx.promptDeleteItems([{ kind: 'dir', id: node.id, name: node.name, path: node.path, size: ctx.nodeSize(node), fullSize: node[ctx.metric()] || 0, logical: node.logical, physical: node.physical }]) }
+            ctx.buildStageMenuItem([dirTarget], 'folder'),
+            { label: 'Delete folder permanently…', icon: 'trash-2', danger: true, shortcut: 'Del', disabled: node.id === state.rootId || state.scanning, action: () => ctx.promptDeleteItems([dirTarget]) }
           ]);
         }
       });
@@ -468,6 +545,7 @@
     return {
       scheduleBuild,
       buildTree,
+      zoomToNode,
       renderBreadcrumb,
       updateScopeBadge,
       hideTooltip,
